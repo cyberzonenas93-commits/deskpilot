@@ -1,0 +1,14 @@
+.DS_Store
+.firebase/
+**/node_modules/
+
+desktop/release/
+desktop/dist/
+
+mobile/build/
+mobile/.dart_tool/
+mobile/.flutter-plugins
+mobile/.flutter-plugins-dependencies
+mobile/ios/Pods/
+mobile/ios/.symlinks/
+mobile/macos/Pods/

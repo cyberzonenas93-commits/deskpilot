@@ -1,0 +1,24 @@
+{
+  "name": "codex-remote-agent",
+  "version": "1.0.0",
+  "description": "Desktop Codex agent controlled from a mobile client.",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node index.js",
+    "start:internet": "CODEX_REMOTE_TUNNEL=1 node index.js"
+  },
+  "keywords": [
+    "codex",
+    "remote-control",
+    "agent"
+  ],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "express": "^5.2.1",
+    "localtunnel": "^2.0.2"
+  }
+}

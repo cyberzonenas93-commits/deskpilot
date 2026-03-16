@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "192578940522",
+    "project_id": "deskpilot-1fad9",
+    "storage_bucket": "deskpilot-1fad9.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:192578940522:android:d34ae8897474eb1d712413",
+        "android_client_info": {
+          "package_name": "com.deskpilot.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyC95yvA9nKxDEop2Yl0YrYfI7YdXK377Wk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

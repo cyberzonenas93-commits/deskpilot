@@ -4,10 +4,15 @@ const os = require("os");
 const path = require("path");
 const readline = require("readline");
 const { spawn, spawnSync } = require("child_process");
+const {
+  detectAgentRuntimes,
+  resolveAgentRuntime,
+} = require("./agent_integrations");
 
 const MAX_LOG_LINES = 250;
 const MAX_TASK_RUNTIME_MS = 10 * 60 * 1000;
 const MAX_ATTACHMENT_DOWNLOAD_BYTES = 20 * 1024 * 1024;
+const DEFAULT_AGENT_RUNTIME_ID = "codex";
 const DANGEROUS_PATTERN =
   /\b(rm|del|delete|erase|remove|reset|drop|truncate|format|deploy|publish|push|force|chmod|chown|kill|shutdown|reboot|payment|charge|refund|payout)\b/i;
 const IGNORED_STDERR_PATTERNS = [
@@ -144,6 +149,8 @@ async function stagePromptMediaAttachments(taskId, attachments) {
   if (normalized.length === 0) {
     return {
       promptPrefix: "",
+      extraDirectories: [],
+      localPaths: [],
       cleanup: async () => {},
     };
   }
@@ -205,6 +212,10 @@ async function stagePromptMediaAttachments(taskId, attachments) {
 
   return {
     promptPrefix: `${lines.join("\n")}\n\n`,
+    extraDirectories: [targetDir],
+    localPaths: staged
+      .map((attachment) => String(attachment.localPath || "").trim())
+      .filter(Boolean),
     cleanup: async () => {
       try {
         await fs.promises.rm(targetDir, { recursive: true, force: true });
@@ -286,19 +297,537 @@ function assessTaskRisk(task, settings, workspaces) {
   };
 }
 
+function normalizeAgentRuntimeId(value) {
+  return String(value || DEFAULT_AGENT_RUNTIME_ID).trim() || DEFAULT_AGENT_RUNTIME_ID;
+}
+
+function normalizeSearchText(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function uniquePaths(values = []) {
+  return [
+    ...new Set(
+      values
+        .map((entry) => String(entry || "").trim())
+        .filter(Boolean)
+        .map((entry) => path.resolve(entry)),
+    ),
+  ];
+}
+
+function sanitizeSessionFragment(value, fallback = "session") {
+  const normalized = String(value || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return normalized || fallback;
+}
+
+function makeSyntheticSessionId(runtimeId, taskId) {
+  return `${sanitizeSessionFragment(runtimeId, "runtime")}-${sanitizeSessionFragment(taskId, "task")}`;
+}
+
+function ensureParentDir(targetPath) {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+}
+
+function buildAiderHistoryPath(cwd, sessionId) {
+  return path.join(
+    cwd,
+    ".deskpilot",
+    "sessions",
+    `${sanitizeSessionFragment(sessionId, "aider-session")}.chat.md`,
+  );
+}
+
+function findNestedStringByKeys(value, keys = [], depth = 0) {
+  if (depth > 6 || value == null) {
+    return "";
+  }
+
+  if (typeof value === "string") {
+    return value.trim();
+  }
+
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const found = findNestedStringByKeys(entry, keys, depth + 1);
+      if (found) {
+        return found;
+      }
+    }
+    return "";
+  }
+
+  if (typeof value !== "object") {
+    return "";
+  }
+
+  for (const key of keys) {
+    if (value[key] == null) {
+      continue;
+    }
+    const found = findNestedStringByKeys(value[key], keys, depth + 1);
+    if (found) {
+      return found;
+    }
+  }
+
+  for (const nested of Object.values(value)) {
+    const found = findNestedStringByKeys(nested, keys, depth + 1);
+    if (found) {
+      return found;
+    }
+  }
+
+  return "";
+}
+
+function extractTextContent(value, depth = 0) {
+  if (depth > 6 || value == null) {
+    return "";
+  }
+
+  if (typeof value === "string") {
+    return value.trim();
+  }
+
+  if (Array.isArray(value)) {
+    const parts = value
+      .map((entry) => extractTextContent(entry, depth + 1))
+      .filter(Boolean);
+    return parts.join("\n").trim();
+  }
+
+  if (typeof value !== "object") {
+    return "";
+  }
+
+  if (value.type === "text" && typeof value.text === "string") {
+    return value.text.trim();
+  }
+
+  const preferredKeys = [
+    "result",
+    "response",
+    "text",
+    "message",
+    "content",
+    "output",
+    "delta",
+    "answer",
+    "assistant",
+    "summary",
+  ];
+  for (const key of preferredKeys) {
+    if (value[key] == null) {
+      continue;
+    }
+    const extracted = extractTextContent(value[key], depth + 1);
+    if (extracted) {
+      return extracted;
+    }
+  }
+
+  if (Array.isArray(value.content)) {
+    const blocks = value.content
+      .map((entry) => extractTextContent(entry, depth + 1))
+      .filter(Boolean);
+    if (blocks.length > 0) {
+      return blocks.join("\n").trim();
+    }
+  }
+
+  return "";
+}
+
+function appendFinalMessage(runtimeState, text, options = {}) {
+  const normalized = String(text || "").trim();
+  if (!normalized) {
+    return "";
+  }
+
+  if (options.append) {
+    if (!runtimeState.finalMessage) {
+      runtimeState.finalMessage = normalized;
+    } else if (!runtimeState.finalMessage.endsWith(normalized)) {
+      runtimeState.finalMessage = `${runtimeState.finalMessage}${normalized}`;
+    }
+  } else {
+    runtimeState.finalMessage = normalized;
+  }
+
+  return runtimeState.finalMessage;
+}
+
+function fallbackFinalMessage(runtimeState) {
+  if (runtimeState.finalMessage) {
+    return runtimeState.finalMessage;
+  }
+
+  const visibleLines = runtimeState.stdoutLines
+    .map((line) => String(line || "").trim())
+    .filter(Boolean)
+    .filter((line) => !/^(warning|info|debug)\b/i.test(line));
+  if (visibleLines.length === 0) {
+    return "";
+  }
+
+  return visibleLines.slice(-8).join("\n").trim();
+}
+
+function listOpenCodeSessions(command, cwd) {
+  try {
+    const result = spawnSync(command, ["session", "list", "--format", "json"], {
+      cwd,
+      env: { ...process.env },
+      encoding: "utf8",
+    });
+    if (result.status !== 0) {
+      return [];
+    }
+
+    const parsed = JSON.parse(String(result.stdout || "[]"));
+    if (Array.isArray(parsed)) {
+      return parsed;
+    }
+    if (Array.isArray(parsed.sessions)) {
+      return parsed.sessions;
+    }
+  } catch {
+    // Ignore session-list parsing failures.
+  }
+  return [];
+}
+
+function inferOpenCodeSessionId(command, cwd, sessionTitle) {
+  const normalizedTitle = normalizeSearchText(sessionTitle);
+  if (!normalizedTitle) {
+    return "";
+  }
+
+  const sessions = listOpenCodeSessions(command, cwd);
+  const match =
+    sessions.find((session) =>
+      normalizeSearchText(session?.title || "") === normalizedTitle,
+    ) ||
+    sessions.find((session) =>
+      normalizeSearchText(session?.title || "").includes(normalizedTitle),
+    ) ||
+    sessions.find((session) =>
+      normalizeSearchText(session?.name || "").includes(normalizedTitle),
+    ) ||
+    null;
+
+  return String(match?.id || match?.sessionId || "").trim();
+}
+
+function resolveRuntimeCommandOverrides(options = {}) {
+  return {
+    codex: resolveCodexCommand(options.codexCommand),
+  };
+}
+
+function resolveInstalledTaskRuntime(runtimeId, options = {}) {
+  const normalizedRuntimeId = normalizeAgentRuntimeId(runtimeId);
+  const commandOverrides = resolveRuntimeCommandOverrides(options);
+  const runtime = resolveAgentRuntime(normalizedRuntimeId, {
+    commandOverrides,
+  });
+
+  if (!runtime) {
+    return null;
+  }
+
+  if (runtime.id === DEFAULT_AGENT_RUNTIME_ID) {
+    return {
+      ...runtime,
+      command: resolveCodexCommand(commandOverrides.codex || runtime.command),
+    };
+  }
+
+  return runtime.command ? runtime : null;
+}
+
+function listRunnableAgentRuntimes(options = {}) {
+  const commandOverrides = resolveRuntimeCommandOverrides(options);
+  return detectAgentRuntimes({ commandOverrides }).filter(
+    (runtime) => runtime.supportsTaskExecution === true,
+  );
+}
+
+function runtimeExitError(runtime, code) {
+  const label = runtime?.name || runtime?.id || "Agent runtime";
+  return `${label} exited with code ${code}.`;
+}
+
+function buildRuntimeLaunchPlan({
+  runtime,
+  task,
+  cwd,
+  sandboxMode,
+  promptText,
+  resumeSessionId,
+  extraDirectories = [],
+  localPaths = [],
+}) {
+  const sharedDirectories = uniquePaths(extraDirectories).filter((entry) =>
+    pathExists(entry),
+  );
+
+  if (runtime.id === "codex") {
+    return {
+      command: runtime.command,
+      args: resumeSessionId
+        ? [
+            "exec",
+            "resume",
+            "--json",
+            "--skip-git-repo-check",
+            "-c",
+            'approval_policy="never"',
+            resumeSessionId,
+            promptText,
+          ]
+        : [
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "-c",
+            'approval_policy="never"',
+            "-s",
+            sandboxMode,
+            "-C",
+            cwd,
+            promptText,
+          ],
+      initialSessionId: resumeSessionId,
+    };
+  }
+
+  if (runtime.id === "claude-code") {
+    const args = [];
+    if (resumeSessionId) {
+      args.push("--resume", resumeSessionId);
+    }
+    sharedDirectories.forEach((directory) => {
+      args.push("--add-dir", directory);
+    });
+    if (sandboxMode === "read-only") {
+      args.push("--permission-mode", "plan");
+    } else if (sandboxMode === "workspace-write") {
+      args.push("--permission-mode", "acceptEdits");
+    } else {
+      args.push("--dangerously-skip-permissions");
+    }
+    args.push("-p", promptText, "--output-format", "stream-json");
+    return {
+      command: runtime.command,
+      args,
+      initialSessionId: resumeSessionId,
+    };
+  }
+
+  if (runtime.id === "gemini-cli") {
+    const args = [];
+    if (resumeSessionId) {
+      args.push("--resume", resumeSessionId);
+    }
+    sharedDirectories.forEach((directory) => {
+      args.push("--include-directories", directory);
+    });
+    if (sandboxMode === "read-only") {
+      args.push("--approval-mode", "plan");
+    } else {
+      args.push("--approval-mode", "yolo");
+      if (sandboxMode !== "danger-full-access") {
+        args.push("--sandbox");
+      }
+    }
+    args.push("-p", promptText, "--output-format", "stream-json");
+    return {
+      command: runtime.command,
+      args,
+      initialSessionId: resumeSessionId,
+    };
+  }
+
+  if (runtime.id === "aider") {
+    const sessionId = resumeSessionId || makeSyntheticSessionId(runtime.id, task.taskId);
+    const historyPath = buildAiderHistoryPath(cwd, sessionId);
+    ensureParentDir(historyPath);
+    const args = [
+      "--yes",
+      "--no-pretty",
+      "--no-auto-commits",
+      "--no-dirty-commits",
+      "--chat-history-file",
+      historyPath,
+      "--message",
+      promptText,
+    ];
+    if (resumeSessionId || fs.existsSync(historyPath)) {
+      args.push("--restore-chat-history");
+    }
+    return {
+      command: runtime.command,
+      args,
+      initialSessionId: sessionId,
+    };
+  }
+
+  if (runtime.id === "goose") {
+    const sessionId = resumeSessionId || makeSyntheticSessionId(runtime.id, task.taskId);
+    const args = ["run", "--output-format", "stream-json", "-q", "-n", sessionId];
+    if (resumeSessionId) {
+      args.push("-r");
+    }
+    args.push("-t", promptText);
+    return {
+      command: runtime.command,
+      args,
+      initialSessionId: sessionId,
+    };
+  }
+
+  if (runtime.id === "opencode") {
+    const sessionTitle = resumeSessionId ? "" : `DeskPilot ${sanitizeSessionFragment(task.taskId, "task")}`;
+    const args = ["run", "--format", "json"];
+    if (resumeSessionId) {
+      args.push("--session", resumeSessionId);
+    } else if (sessionTitle) {
+      args.push("--title", sessionTitle);
+    }
+    localPaths.forEach((entry) => {
+      args.push("--file", entry);
+    });
+    args.push(promptText);
+    return {
+      command: runtime.command,
+      args,
+      initialSessionId: resumeSessionId,
+      sessionTitle,
+    };
+  }
+
+  throw new Error(`DeskPilot does not know how to execute ${runtime.id} yet.`);
+}
+
+function scanStructuredRuntimeEvent(runtime, parsed) {
+  const runtimeId = runtime?.id || "";
+  const sessionId = findNestedStringByKeys(parsed, [
+    "session_id",
+    "sessionId",
+    "sessionID",
+    "thread_id",
+    "threadId",
+  ]);
+  const eventType = String(parsed?.type || parsed?.event || "").toLowerCase().trim();
+  const extractedText = extractTextContent(parsed);
+
+  if (runtimeId === "codex") {
+    if (parsed.type === "thread.started") {
+      return {
+        sessionId,
+        finalMessage: "",
+        appendFinalMessage: false,
+      };
+    }
+    if (parsed.type === "item.completed" && parsed.item?.type === "agent_message") {
+      return {
+        sessionId,
+        finalMessage: String(parsed.item.text || "").trim(),
+        appendFinalMessage: false,
+      };
+    }
+    return {
+      sessionId,
+      finalMessage: "",
+      appendFinalMessage: false,
+    };
+  }
+
+  if (runtimeId === "claude-code") {
+    if (eventType === "assistant") {
+      return {
+        sessionId,
+        finalMessage: extractTextContent(parsed.message || parsed.content || parsed),
+        appendFinalMessage: true,
+      };
+    }
+    if (eventType === "result") {
+      return {
+        sessionId,
+        finalMessage: extractTextContent(parsed.result || parsed),
+        appendFinalMessage: false,
+      };
+    }
+  }
+
+  if (runtimeId === "gemini-cli") {
+    if (eventType === "message") {
+      return {
+        sessionId,
+        finalMessage: extractTextContent(parsed.message || parsed.content || parsed),
+        appendFinalMessage: true,
+      };
+    }
+    if (eventType === "result") {
+      return {
+        sessionId,
+        finalMessage: extractTextContent(parsed.response || parsed.result || parsed),
+        appendFinalMessage: false,
+      };
+    }
+  }
+
+  if (/tool/i.test(eventType)) {
+    return {
+      sessionId,
+      finalMessage: "",
+      appendFinalMessage: false,
+    };
+  }
+
+  if (/(result|complete|completed|final|assistant|response|message)/i.test(eventType)) {
+    return {
+      sessionId,
+      finalMessage: extractedText,
+      appendFinalMessage: !/(result|complete|completed|final)/i.test(eventType),
+    };
+  }
+
+  return {
+    sessionId,
+    finalMessage: "",
+    appendFinalMessage: false,
+  };
+}
+
 class TaskRunner extends EventEmitter {
   constructor(options = {}) {
     super();
-    this.codexCommand = resolveCodexCommand(options.codexCommand);
+    this.runtimeCommandOverrides = resolveRuntimeCommandOverrides(options);
+    this.codexCommand = this.runtimeCommandOverrides.codex;
     this.children = new Map();
     this.taskMeta = new Map();
   }
 
   getState() {
+    const runnableRuntimes = listRunnableAgentRuntimes({
+      codexCommand: this.codexCommand,
+    });
     const activeTaskIds = [...this.children.keys()];
     return {
       codexCommand: this.codexCommand,
       hasCodexBinary: Boolean(resolveCodexCommand(this.codexCommand)),
+      defaultAgentRuntimeId: DEFAULT_AGENT_RUNTIME_ID,
+      supportedAgentRuntimeIds: runnableRuntimes.map((runtime) => runtime.id),
+      availableAgentRuntimes: runnableRuntimes,
       activeTaskId: activeTaskIds[0] || null,
       activeTaskIds,
       activeTaskCount: activeTaskIds.length,
@@ -311,37 +840,40 @@ class TaskRunner extends EventEmitter {
   }
 
   async startTask(task) {
+    const agentRuntimeId = normalizeAgentRuntimeId(task.agentRuntimeId);
+    const runtime = resolveInstalledTaskRuntime(agentRuntimeId, {
+      codexCommand: this.codexCommand,
+    });
+    if (!runtime) {
+      throw new Error(
+        `DeskPilot could not find a runnable ${agentRuntimeId} command on this computer.`,
+      );
+    }
+    if (runtime.supportsTaskExecution !== true) {
+      throw new Error(`${runtime.name || runtime.id} is detected, but DeskPilot cannot execute it yet.`);
+    }
+
     const sandboxMode = normalizeSandboxMode(task.sandboxMode);
     const cwd = path.resolve(String(task.cwd || ""));
-    const resumeThreadId = String(task.resumeThreadId || "").trim();
+    const resumeSessionId = String(task.resumeSessionId || task.resumeThreadId || "").trim();
+    if (resumeSessionId && runtime.supportsSessionResume !== true) {
+      throw new Error(`${runtime.name || runtime.id} does not support continuing an earlier session.`);
+    }
     const attachmentStage = await stagePromptMediaAttachments(
       task.taskId,
       task.mediaAttachments,
     );
     const promptText = `${attachmentStage.promptPrefix}${String(task.prompt || "")}`;
-    const args = resumeThreadId
-      ? [
-          "exec",
-          "resume",
-          "--json",
-          "--skip-git-repo-check",
-          "-c",
-          'approval_policy="never"',
-          resumeThreadId,
-          promptText,
-        ]
-      : [
-          "exec",
-          "--json",
-          "--skip-git-repo-check",
-          "-c",
-          'approval_policy="never"',
-          "-s",
-          sandboxMode,
-          "-C",
-          cwd,
-          promptText,
-        ];
+    const launchPlan = buildRuntimeLaunchPlan({
+      runtime,
+      task,
+      cwd,
+      sandboxMode,
+      promptText,
+      resumeSessionId,
+      extraDirectories: attachmentStage.extraDirectories,
+      localPaths: attachmentStage.localPaths,
+    });
 
     this.emit("task-event", {
       taskId: task.taskId,
@@ -350,25 +882,45 @@ class TaskRunner extends EventEmitter {
       startedAt: new Date().toISOString(),
     });
 
-    const taskMeta = {
+    let taskMeta = {
       taskId: task.taskId,
       cwd,
+      agentRuntimeId,
       sandboxMode,
-      resumeThreadId,
+      resumeSessionId,
       promptPreview: String(task.prompt || "").trim().slice(0, 240),
       startedAt: new Date().toISOString(),
       pid: null,
-      threadId: resumeThreadId || "",
+      command: launchPlan.command,
+      runtimeName: runtime.name,
+      sessionId: launchPlan.initialSessionId || resumeSessionId || "",
+      sessionRuntimeId: runtime.id,
+      sessionKind: runtime.sessionKind || "session",
+      supportsSessionResume: runtime.supportsSessionResume === true,
+      threadId:
+        runtime.id === DEFAULT_AGENT_RUNTIME_ID
+          ? launchPlan.initialSessionId || resumeSessionId || ""
+          : "",
       status: "running",
     };
     this.taskMeta.set(task.taskId, taskMeta);
+    const updateTaskMeta = (patch = {}) => {
+      taskMeta = {
+        ...(this.taskMeta.get(task.taskId) || taskMeta),
+        ...patch,
+      };
+      this.taskMeta.set(task.taskId, taskMeta);
+      return taskMeta;
+    };
 
-    const child = spawn(this.codexCommand, args, {
+    const child = spawn(launchPlan.command, launchPlan.args, {
       cwd,
       env: { ...process.env },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    taskMeta.pid = child.pid || null;
+    taskMeta = updateTaskMeta({
+      pid: child.pid || null,
+    });
     this.emit("task-event", {
       taskId: task.taskId,
       type: "process.started",
@@ -389,9 +941,9 @@ class TaskRunner extends EventEmitter {
     this.emit("task-event", {
       taskId: task.taskId,
       type: "log",
-      line: resumeThreadId
-        ? `Resuming Codex thread ${resumeThreadId} from ${cwd}.`
-        : `Starting Codex in ${cwd} with sandbox ${sandboxMode}.`,
+      line: resumeSessionId
+        ? `Resuming ${runtime.name || runtime.id} session ${resumeSessionId} from ${cwd}.`
+        : `Starting ${runtime.name || runtime.id} in ${cwd} with sandbox ${sandboxMode}.`,
     });
     if (attachmentStage.promptPrefix) {
       this.emit("task-event", {
@@ -400,12 +952,60 @@ class TaskRunner extends EventEmitter {
         line: "DeskPilot staged media attachments for this prompt.",
       });
     }
-    if (resumeThreadId) {
+
+    const runtimeState = {
+      sessionId: launchPlan.initialSessionId || resumeSessionId || "",
+      sessionTitle: launchPlan.sessionTitle || "",
+      finalMessage: "",
+      lastEmittedFinalMessage: "",
+      stdoutLines: [],
+    };
+    const emitSession = (sessionId) => {
+      const normalizedSessionId = String(sessionId || "").trim();
+      if (!normalizedSessionId) {
+        return;
+      }
+
+      runtimeState.sessionId = normalizedSessionId;
+      updateTaskMeta({
+        sessionId: normalizedSessionId,
+        sessionRuntimeId: runtime.id,
+        sessionKind: runtime.sessionKind || "session",
+        supportsSessionResume: runtime.supportsSessionResume === true,
+        threadId: runtime.id === DEFAULT_AGENT_RUNTIME_ID ? normalizedSessionId : "",
+      });
       this.emit("task-event", {
         taskId: task.taskId,
-        type: "thread",
-        threadId: resumeThreadId,
+        type: "session",
+        sessionId: normalizedSessionId,
+        sessionRuntimeId: runtime.id,
+        sessionKind: runtime.sessionKind || "session",
+        supportsSessionResume: runtime.supportsSessionResume === true,
       });
+      if (runtime.id === DEFAULT_AGENT_RUNTIME_ID) {
+        this.emit("task-event", {
+          taskId: task.taskId,
+          type: "thread",
+          threadId: normalizedSessionId,
+        });
+      }
+    };
+    const emitFinalMessage = (text) => {
+      const normalizedText = String(text || "").trim();
+      if (!normalizedText || normalizedText === runtimeState.lastEmittedFinalMessage) {
+        return;
+      }
+
+      runtimeState.lastEmittedFinalMessage = normalizedText;
+      this.emit("task-event", {
+        taskId: task.taskId,
+        type: "final_message",
+        finalMessage: normalizedText,
+      });
+    };
+
+    if (launchPlan.initialSessionId || resumeSessionId) {
+      emitSession(launchPlan.initialSessionId || resumeSessionId);
     }
 
     const stdoutReader = readline.createInterface({ input: child.stdout });
@@ -415,6 +1015,8 @@ class TaskRunner extends EventEmitter {
       if (!line.trim()) {
         return;
       }
+      runtimeState.stdoutLines.push(line);
+      runtimeState.stdoutLines = runtimeState.stdoutLines.slice(-120);
       try {
         const parsed = JSON.parse(line);
         this.emit("task-event", {
@@ -422,29 +1024,24 @@ class TaskRunner extends EventEmitter {
           type: "event",
           event: parsed,
         });
-
-        if (parsed.type === "thread.started") {
-          if (this.taskMeta.has(task.taskId)) {
-            this.taskMeta.set(task.taskId, {
-              ...this.taskMeta.get(task.taskId),
-              threadId: parsed.thread_id || "",
-            });
-          }
-          this.emit("task-event", {
-            taskId: task.taskId,
-            type: "thread",
-            threadId: parsed.thread_id || null,
-          });
+        const runtimeScan = scanStructuredRuntimeEvent(runtime, parsed);
+        if (runtimeScan.sessionId) {
+          emitSession(runtimeScan.sessionId);
         }
-
-        if (parsed.type === "item.completed" && parsed.item?.type === "agent_message") {
-          this.emit("task-event", {
-            taskId: task.taskId,
-            type: "final_message",
-            finalMessage: String(parsed.item.text || "").trim(),
+        if (runtimeScan.finalMessage) {
+          appendFinalMessage(runtimeState, runtimeScan.finalMessage, {
+            append: runtimeScan.appendFinalMessage,
           });
+          if (!runtimeScan.appendFinalMessage) {
+            emitFinalMessage(runtimeState.finalMessage);
+          }
         }
       } catch {
+        if (runtime.id === "aider") {
+          appendFinalMessage(runtimeState, line, {
+            append: true,
+          });
+        }
         this.emit("task-event", {
           taskId: task.taskId,
           type: "log",
@@ -491,11 +1088,31 @@ class TaskRunner extends EventEmitter {
     child.on("close", (code, signal) => {
       clearTimeout(runtimeTimer);
       this.children.delete(task.taskId);
-      this.taskMeta.delete(task.taskId);
       attachmentStage.cleanup();
 
       const completedAt = new Date().toISOString();
+      if (runtime.id === "opencode" && !runtimeState.sessionId && launchPlan.sessionTitle) {
+        const inferredSessionId = inferOpenCodeSessionId(
+          launchPlan.command,
+          cwd,
+          launchPlan.sessionTitle,
+        );
+        if (inferredSessionId) {
+          emitSession(inferredSessionId);
+        }
+      }
+
+      const completedFinalMessage = fallbackFinalMessage(runtimeState);
+      if (code === 0 && completedFinalMessage) {
+        emitFinalMessage(completedFinalMessage);
+      }
+
       if (signal === "SIGTERM") {
+        const cancelledMeta = updateTaskMeta({
+          status: "cancelled",
+          completedAt,
+        });
+        this.taskMeta.delete(task.taskId);
         this.emit("task-event", {
           taskId: task.taskId,
           type: "status",
@@ -507,7 +1124,7 @@ class TaskRunner extends EventEmitter {
           taskId: task.taskId,
           type: "process.exited",
           process: {
-            ...taskMeta,
+            ...cancelledMeta,
             status: "cancelled",
             exitCode: code,
             completedAt,
@@ -516,22 +1133,30 @@ class TaskRunner extends EventEmitter {
         return;
       }
 
+      const exitError = code === 0 ? "" : runtimeExitError(runtime, code);
+      const finalMeta = updateTaskMeta({
+        status: code === 0 ? "completed" : "failed",
+        exitCode: code,
+        error: exitError,
+        completedAt,
+      });
+      this.taskMeta.delete(task.taskId);
       this.emit("task-event", {
         taskId: task.taskId,
         type: "status",
         status: code === 0 ? "completed" : "failed",
         completedAt,
         exitCode: code,
-        error: code === 0 ? "" : `Codex exited with code ${code}.`,
+        error: exitError,
       });
       this.emit("task-event", {
         taskId: task.taskId,
         type: "process.exited",
         process: {
-          ...taskMeta,
+          ...finalMeta,
           status: code === 0 ? "completed" : "failed",
           exitCode: code,
-          error: code === 0 ? "" : `Codex exited with code ${code}.`,
+          error: exitError,
           completedAt,
         },
       });
@@ -584,10 +1209,14 @@ function makeDefaultWorkspaces() {
 }
 
 module.exports = {
+  DEFAULT_AGENT_RUNTIME_ID,
   MAX_LOG_LINES,
   TaskRunner,
   assessTaskRisk,
+  buildRuntimeLaunchPlan,
   makeDefaultWorkspaces,
   normalizeSandboxMode,
   resolveCodexCommand,
+  resolveInstalledTaskRuntime,
+  scanStructuredRuntimeEvent,
 };

@@ -19,11 +19,18 @@ const localtunnel = require("localtunnel");
 const QRCode = require("qrcode");
 
 const {
+  DEFAULT_AGENT_RUNTIME_ID,
   TaskRunner,
   assessTaskRisk,
   makeDefaultWorkspaces,
   resolveCodexCommand,
 } = require("./lib/task_runner");
+const {
+  detectAgentRuntimes,
+  enrichInstalledApplications,
+  listCompatibleAiApplications,
+  resolveApplicationTarget,
+} = require("./lib/agent_integrations");
 
 let mainWindow = null;
 let isQuittingApp = false;
@@ -115,10 +122,18 @@ function makeDefaultState() {
     openAtLogin: true,
     runWhenLocked: true,
     codexCommand: resolveCodexCommand(process.env.CODEX_BIN),
+    preferredAiApplicationId: "",
+    preferredAgentRuntimeId: DEFAULT_AGENT_RUNTIME_ID,
   };
 }
 
 function buildLocalStatePayload() {
+  const installedApplications = listInstalledApplications();
+  const agentRuntimes = detectAgentRuntimes({
+    commandOverrides: {
+      codex: state.codexCommand,
+    },
+  });
   return {
     ...state,
     platform: process.platform,
@@ -126,7 +141,9 @@ function buildLocalStatePayload() {
     codexMirror: getCodexMirrorState().status,
     runningCodexProcesses: getCodexMirrorState().processes,
     desktopLiveStream: getDesktopStreamState(),
-    installedApplications: listInstalledApplications(),
+    installedApplications,
+    aiCompatibleApplications: listCompatibleAiApplications(installedApplications),
+    agentRuntimes,
     taskRunner: runner.getState(),
   };
 }
@@ -275,7 +292,7 @@ function listInstalledApplications() {
       }
     }
 
-    return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return enrichInstalledApplications([...seen.values()]);
   }
 
   if (process.platform === "win32") {
@@ -286,19 +303,43 @@ function listInstalledApplications() {
 }
 
 function launchDesktopApplication(target) {
+  const installedApplications = listInstalledApplications();
   const requested =
     typeof target === "string"
       ? String(target || "").trim()
-      : String(target?.appName || target?.name || target?.path || "").trim();
+      : String(
+          target?.appName ||
+            target?.name ||
+            target?.applicationId ||
+            target?.integrationId ||
+            target?.path ||
+            "",
+        ).trim();
+  const resolvedTarget =
+    typeof target === "string"
+      ? resolveApplicationTarget({ appName: requested }, installedApplications)
+      : resolveApplicationTarget(target, installedApplications);
   const requestedPath =
-    typeof target === "string" ? "" : String(target?.appPath || target?.path || "").trim();
+    String(resolvedTarget?.path || (typeof target === "string" ? "" : target?.appPath || target?.path || ""))
+      .trim();
+  const openPath =
+    typeof target === "string"
+      ? ""
+      : resolveDesktopPath(target?.workspacePath || target?.openPath || "");
   if (!requested) {
     throw new Error("Choose an application first.");
+  }
+  if (openPath && !fs.existsSync(openPath)) {
+    throw new Error(`The workspace path does not exist: ${openPath}`);
   }
 
   if (process.platform === "darwin") {
     if (requestedPath && fs.existsSync(requestedPath)) {
-      const result = spawnSync("open", [requestedPath], {
+      const args = ["-a", requestedPath];
+      if (openPath) {
+        args.push(openPath);
+      }
+      const result = spawnSync("open", args, {
         encoding: "utf8",
       });
       if (result.status !== 0) {
@@ -308,21 +349,30 @@ function launchDesktopApplication(target) {
         throw new Error(message);
       }
       return {
-        name: path.basename(requestedPath).replace(/\.app$/i, ""),
+        name:
+          resolvedTarget?.integrationDisplayName ||
+          resolvedTarget?.name ||
+          path.basename(requestedPath).replace(/\.app$/i, ""),
         path: requestedPath,
+        openedPath: openPath,
+        integrationId: resolvedTarget?.integrationId || "",
       };
     }
 
-    const applications = listInstalledApplications();
     const normalized = requested.toLowerCase();
-    const exactMatch = applications.find((appEntry) => appEntry.id === normalized);
+    const exactMatch = installedApplications.find((appEntry) => appEntry.id === normalized);
     const looseMatch =
+      resolvedTarget ||
       exactMatch ||
-      applications.find((appEntry) => appEntry.name.toLowerCase() === normalized) ||
-      applications.find((appEntry) => appEntry.name.toLowerCase().includes(normalized));
+      installedApplications.find((appEntry) => appEntry.name.toLowerCase() === normalized) ||
+      installedApplications.find((appEntry) => appEntry.name.toLowerCase().includes(normalized));
 
     const appName = looseMatch?.name || requested;
-    const result = spawnSync("open", ["-a", appName], {
+    const args = ["-a", appName];
+    if (openPath) {
+      args.push(openPath);
+    }
+    const result = spawnSync("open", args, {
       encoding: "utf8",
     });
     if (result.status !== 0) {
@@ -334,11 +384,27 @@ function launchDesktopApplication(target) {
     return {
       name: appName,
       path: looseMatch?.path || "",
+      openedPath: openPath,
+      integrationId: looseMatch?.integrationId || "",
     };
   }
 
   if (process.platform === "win32") {
-    const result = spawnSync("cmd", ["/c", "start", "", requested], {
+    if (requestedPath && fs.existsSync(requestedPath)) {
+      const child = spawn(requestedPath, openPath ? [openPath] : [], {
+        detached: true,
+        stdio: "ignore",
+      });
+      child.unref();
+      return {
+        name: resolvedTarget?.name || path.basename(requestedPath, path.extname(requestedPath)),
+        path: requestedPath,
+        openedPath: openPath,
+        integrationId: resolvedTarget?.integrationId || "",
+      };
+    }
+
+    const result = spawnSync("cmd", ["/c", "start", "", requested, ...(openPath ? [openPath] : [])], {
       encoding: "utf8",
       shell: false,
     });
@@ -351,6 +417,8 @@ function launchDesktopApplication(target) {
     return {
       name: requested,
       path: "",
+      openedPath: openPath,
+      integrationId: resolvedTarget?.integrationId || "",
     };
   }
 

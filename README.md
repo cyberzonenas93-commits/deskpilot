@@ -19,6 +19,8 @@ The desktop and phone now connect automatically when they are signed into the sa
 - Same-account auto-connect between phone and desktop
 - Firebase relay for internet access
 - Approval and workspace security policies stored locally on each desktop
+- Compatible AI-editor launching for apps like Cursor, VS Code-family editors, Zed, and JetBrains IDEs
+- Explicit agent-runtime routing with resumable session metadata for Codex, Claude Code, Gemini CLI, Aider, Goose, and OpenCode when those CLIs are installed
 - Desktop packaging scripts for distributable macOS and Windows builds
 - End-user setup guide in [docs/end_user_setup.md](docs/end_user_setup.md)
 - Release/operator guide in [docs/release_guide.md](docs/release_guide.md)
@@ -65,6 +67,7 @@ Checks:
 
 ```bash
 npm run check
+npm test
 ```
 
 Build distributables:
@@ -105,7 +108,8 @@ firebase deploy --only storage
 
 ## Notes
 
-- DeskPilot depends on Codex being installed on the desktop machine.
+- DeskPilot defaults to Codex, but it can detect and execute other supported agent CLIs when they are installed locally.
+- AI-editor compatibility detection currently scans installed desktop apps directly on macOS.
 - iPhone push notifications still require APNs credentials in the Firebase console.
 - Firebase Storage must be initialized in the Firebase console before media uploads from prompts can work.
 - The desktop renderer currently uses Firebase web SDK modules from Google’s CDN, so the desktop app needs internet access.

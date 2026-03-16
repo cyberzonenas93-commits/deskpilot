@@ -17,6 +17,7 @@ import 'package:uuid/uuid.dart';
 
 const _prefsInstallationId = 'deskpilot_installation_id';
 const _prefsSelectedDesktopId = 'deskpilot_selected_desktop_id';
+const _prefsSelectedAgentRuntimeId = 'deskpilot_selected_agent_runtime_id';
 const _prefsNotificationsEnabled = 'deskpilot_notifications_enabled';
 const _prefsBiometricLockEnabled = 'deskpilot_biometric_lock_enabled';
 
@@ -575,9 +576,12 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
   String? _pendingAccountActiveDesktopId;
   String? _selectedWorkspaceId;
   String? _selectedCodexThreadId;
+  String? _selectedAgentRuntimeId;
   String _statusBanner = '';
   bool _hasPrimedTaskObserver = false;
   String? _latestTaskFingerprint;
+  String? _continuationSessionId;
+  String? _continuationSessionRuntimeId;
   String? _continuationThreadId;
   String? _continuationTaskId;
   String? _continuationDesktopId;
@@ -628,6 +632,7 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
       _prefs = prefs;
       _installationId = prefs.getString(_prefsInstallationId) ?? _uuid.v4();
       _selectedDesktopId = prefs.getString(_prefsSelectedDesktopId);
+      _selectedAgentRuntimeId = prefs.getString(_prefsSelectedAgentRuntimeId);
       _notificationsEnabled =
           prefs.getBool(_prefsNotificationsEnabled) ??
           _supportsPushNotifications;
@@ -1230,7 +1235,7 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
       return;
     }
 
-    if (_continuationThreadId != null &&
+    if ((_continuationSessionId != null || _continuationTaskId != null) &&
         _continuationDesktopId != null &&
         desktop['id']?.toString() != _continuationDesktopId) {
       final resumedDesktop = _knownDesktops.where(
@@ -1241,7 +1246,7 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
         unawaited(_setSelectedDesktop(desktop['id']?.toString()));
       } else {
         _showMessage(
-          'The desktop for this Codex thread is not online right now.',
+          'The desktop for this saved continuation is not online right now.',
         );
         return;
       }
@@ -1290,12 +1295,21 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
       await _queueDesktopTask(
         desktopId: desktop['id']?.toString() ?? '',
         prompt: prompt,
+        agentRuntimeId: _effectiveAgentRuntimeId(
+          desktop,
+          requiresCodex:
+              _continuationSessionRuntimeId == 'codex' &&
+              (_continuationSessionId != null || _continuationTaskId != null),
+          forcedRuntimeId: _continuationSessionRuntimeId,
+        ),
         workspaceId: workspace?['id']?.toString(),
         workspaceName:
             workspace?['name']?.toString() ??
             (customPath.isNotEmpty ? 'Custom path' : 'Workspace'),
         workspacePath: workspacePath,
         sandboxMode: _selectedSandbox,
+        resumeSessionId: _continuationSessionId,
+        resumeSessionRuntimeId: _continuationSessionRuntimeId,
         resumeThreadId: _continuationThreadId,
         continuedFromTaskId: _continuationTaskId,
         replyToPrompt: _continuationPromptPreview,
@@ -1324,9 +1338,12 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
     required String desktopId,
     required String prompt,
     required String workspacePath,
+    String? agentRuntimeId,
     String? workspaceId,
     String? workspaceName,
     String? sandboxMode,
+    String? resumeSessionId,
+    String? resumeSessionRuntimeId,
     String? resumeThreadId,
     String? continuedFromTaskId,
     String? replyToPrompt,
@@ -1337,10 +1354,15 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
       'desktopDeviceId': desktopId,
       'mobileInstallationId': _installationId,
       'prompt': prompt,
+      'agentRuntimeId': agentRuntimeId ?? 'codex',
       'workspaceId': workspaceId,
       'workspaceName': workspaceName ?? 'Workspace',
       'workspacePath': workspacePath,
       'sandboxMode': sandboxMode ?? _selectedSandbox,
+      if (resumeSessionId != null && resumeSessionId.isNotEmpty)
+        'resumeSessionId': resumeSessionId,
+      if (resumeSessionRuntimeId != null && resumeSessionRuntimeId.isNotEmpty)
+        'resumeSessionRuntimeId': resumeSessionRuntimeId,
       if (resumeThreadId != null && resumeThreadId.isNotEmpty)
         'resumeThreadId': resumeThreadId,
       if (continuedFromTaskId != null && continuedFromTaskId.isNotEmpty)
@@ -1415,6 +1437,93 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  List<Map<String, dynamic>> _desktopAgentRuntimes(
+    Map<String, dynamic>? desktop, {
+    bool taskExecutionOnly = false,
+  }) {
+    final runtimes =
+        (desktop?['agentRuntimes'] as List<dynamic>? ?? const [])
+            .whereType<Map>()
+            .map((entry) => entry.cast<String, dynamic>())
+            .toList();
+    if (!taskExecutionOnly) {
+      return runtimes;
+    }
+
+    return runtimes
+        .where((runtime) => runtime['supportsTaskExecution'] == true)
+        .toList();
+  }
+
+  String _taskSessionId(Map<String, dynamic> task) {
+    return task['sessionId']?.toString().trim().isNotEmpty == true
+        ? task['sessionId']?.toString().trim() ?? ''
+        : task['threadId']?.toString().trim() ?? '';
+  }
+
+  String _taskSessionRuntimeId(Map<String, dynamic> task) {
+    final runtimeId =
+        task['sessionRuntimeId']?.toString().trim().isNotEmpty == true
+        ? task['sessionRuntimeId']?.toString().trim()
+        : task['agentRuntimeId']?.toString().trim().isNotEmpty == true
+        ? task['agentRuntimeId']?.toString().trim()
+        : task['threadId']?.toString().trim().isNotEmpty == true
+        ? 'codex'
+        : 'codex';
+    return runtimeId ?? 'codex';
+  }
+
+  bool _taskSupportsSessionResume(Map<String, dynamic> task) {
+    if (task['supportsSessionResume'] == true) {
+      return true;
+    }
+    final sessionId = _taskSessionId(task);
+    if (sessionId.isNotEmpty) {
+      return true;
+    }
+    return _taskSessionRuntimeId(task) == 'codex';
+  }
+
+  String _effectiveAgentRuntimeId(
+    Map<String, dynamic>? desktop, {
+    bool requiresCodex = false,
+    String? forcedRuntimeId,
+  }) {
+    if (requiresCodex) {
+      return 'codex';
+    }
+
+    final runtimes = _desktopAgentRuntimes(desktop, taskExecutionOnly: true);
+    final normalizedForcedRuntimeId = forcedRuntimeId?.trim();
+    if (normalizedForcedRuntimeId != null &&
+        normalizedForcedRuntimeId.isNotEmpty &&
+        runtimes.any(
+          (runtime) => runtime['id']?.toString() == normalizedForcedRuntimeId,
+        )) {
+      return normalizedForcedRuntimeId;
+    }
+
+    final selectedRuntimeId = _selectedAgentRuntimeId?.trim();
+    if (selectedRuntimeId != null &&
+        selectedRuntimeId.isNotEmpty &&
+        runtimes.any((runtime) => runtime['id']?.toString() == selectedRuntimeId)) {
+      return selectedRuntimeId;
+    }
+
+    final preferredRuntimeId = desktop?['preferredAgentRuntimeId']?.toString().trim();
+    if (preferredRuntimeId != null &&
+        preferredRuntimeId.isNotEmpty &&
+        runtimes.any((runtime) => runtime['id']?.toString() == preferredRuntimeId)) {
+      return preferredRuntimeId;
+    }
+
+    if (runtimes.isNotEmpty) {
+      return runtimes.first['id']?.toString() ?? 'codex';
+    }
+
+    return 'codex';
   }
 
   void _maybeSurfaceTaskUpdate(List<Map<String, dynamic>> tasks) {
@@ -1589,8 +1698,11 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
   }
 
   bool _taskCanQueueReply(Map<String, dynamic> task) {
-    final threadId = task['threadId']?.toString() ?? '';
-    if (threadId.isNotEmpty) {
+    if (!_taskSupportsSessionResume(task)) {
+      return false;
+    }
+    final sessionId = _taskSessionId(task);
+    if (sessionId.isNotEmpty) {
       return true;
     }
     return _taskCountsAsRunning(task);
@@ -1686,6 +1798,8 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
   }
 
   void _resetContinuationState() {
+    _continuationSessionId = null;
+    _continuationSessionRuntimeId = null;
     _continuationThreadId = null;
     _continuationTaskId = null;
     _continuationDesktopId = null;
@@ -2024,12 +2138,15 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
       await _queueDesktopTask(
         desktopId: desktopId,
         prompt: prompt,
+        agentRuntimeId: 'codex',
         workspaceId: workspace?['id']?.toString(),
         workspaceName:
             workspace?['name']?.toString() ??
             (cwd.isNotEmpty ? 'Thread workspace' : 'Workspace'),
         workspacePath: workspacePath,
         sandboxMode: _selectedSandbox,
+        resumeSessionId: threadId,
+        resumeSessionRuntimeId: 'codex',
         resumeThreadId: threadId,
         replyToPrompt: _codexReplyTargetText(thread),
         attachments: _threadReplyMediaAttachments,
@@ -2298,6 +2415,19 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
             appName: appName,
             appPath: appPath,
           ),
+          onOpenWorkspaceInApplication:
+              (
+                applicationId,
+                appName,
+                appPath,
+                workspacePath,
+              ) => _openWorkspaceInDesktopApplication(
+                desktop,
+                applicationId: applicationId,
+                appName: appName,
+                appPath: appPath,
+                workspacePath: workspacePath,
+              ),
           onRefreshApplications: () => _refreshInstalledApplications(desktop),
           onOpenSocket: () => _requestDevServerSocket(desktop),
           onCloseSocket: _closeDevServerSocket,
@@ -2465,18 +2595,23 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
   }
 
   void _continueTask(Map<String, dynamic> task) {
+    final sessionId = _taskSessionId(task);
+    final sessionRuntimeId = _taskSessionRuntimeId(task);
     final threadId = task['threadId']?.toString() ?? '';
     final desktopId = task['desktopDeviceId']?.toString() ?? '';
     if (desktopId.isEmpty) {
       _showMessage('This task is missing its desktop target.');
       return;
     }
-    if (threadId.isEmpty && !_taskCanQueueReply(task)) {
+    if (sessionId.isEmpty && !_taskCanQueueReply(task)) {
       _showMessage('This task can no longer accept a queued reply.');
       return;
     }
 
     setState(() {
+      _continuationSessionId = sessionId.isNotEmpty ? sessionId : null;
+      _continuationSessionRuntimeId =
+          sessionRuntimeId.isNotEmpty ? sessionRuntimeId : null;
       _continuationThreadId = threadId.isNotEmpty ? threadId : null;
       _continuationTaskId = task['id']?.toString();
       _continuationDesktopId = desktopId;
@@ -2493,9 +2628,9 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
     unawaited(_prefs?.setString(_prefsSelectedDesktopId, desktopId));
     unawaited(_syncActiveDesktopSelection(desktopId));
     _showMessage(
-      threadId.isNotEmpty
+      sessionId.isNotEmpty
           ? 'Your next prompt will reply to this task.'
-          : 'Your next prompt is queued behind this run and will attach once the Codex thread is ready.',
+          : 'Your next prompt is queued behind this run and will attach once the session is ready.',
     );
   }
 
@@ -2504,6 +2639,8 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
     String prompt,
   ) async {
     final trimmedPrompt = prompt.trim();
+    final sessionId = _taskSessionId(task);
+    final sessionRuntimeId = _taskSessionRuntimeId(task);
     final threadId = task['threadId']?.toString() ?? '';
     final desktopId = task['desktopDeviceId']?.toString() ?? '';
     final workspacePath = task['workspacePath']?.toString() ?? '';
@@ -2512,7 +2649,7 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
       _showMessage('This run is missing its desktop target.');
       return;
     }
-    if (threadId.isEmpty && !_taskCanQueueReply(task)) {
+    if (sessionId.isEmpty && !_taskCanQueueReply(task)) {
       _showMessage('DeskPilot can no longer queue a reply for this run.');
       return;
     }
@@ -2536,6 +2673,7 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
       await _queueDesktopTask(
         desktopId: desktopId,
         prompt: trimmedPrompt,
+        agentRuntimeId: sessionRuntimeId,
         workspaceId: task['workspaceId']?.toString(),
         workspaceName:
             task['workspaceName']?.toString().trim().isNotEmpty == true
@@ -2543,12 +2681,15 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
             : 'Workspace',
         workspacePath: workspacePath,
         sandboxMode: _selectedSandbox,
+        resumeSessionId: sessionId.isNotEmpty ? sessionId : null,
+        resumeSessionRuntimeId:
+            sessionRuntimeId.isNotEmpty ? sessionRuntimeId : null,
         resumeThreadId: threadId.isNotEmpty ? threadId : null,
         continuedFromTaskId: task['id']?.toString(),
         replyToPrompt: replyTarget,
       );
       _showMessage(
-        threadId.isNotEmpty
+        sessionId.isNotEmpty
             ? 'Reply sent to the desktop.'
             : 'DeskPilot queued this follow-up and will attach it once the current run finishes syncing.',
       );
@@ -2921,6 +3062,46 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
     }
   }
 
+  Future<void> _openWorkspaceInDesktopApplication(
+    Map<String, dynamic>? desktop, {
+    required String applicationId,
+    required String appName,
+    required String workspacePath,
+    String? appPath,
+  }) async {
+    if (desktop == null) {
+      _showMessage('Choose a desktop first.');
+      return;
+    }
+
+    if (applicationId.trim().isEmpty || workspacePath.trim().isEmpty) {
+      _showMessage('Choose both an editor and a workspace first.');
+      return;
+    }
+
+    try {
+      await _db.collection('desktopCommands').add({
+        'ownerUid': widget.user.uid,
+        'desktopDeviceId': desktop['id']?.toString(),
+        'mobileInstallationId': _installationId,
+        'type': 'open_workspace_in_application',
+        'applicationId': applicationId.trim(),
+        'appName': appName.trim(),
+        'appPath': appPath?.trim(),
+        'workspacePath': workspacePath.trim(),
+        'status': 'queued',
+        'createdAt': FieldValue.serverTimestamp(),
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+      _showMessage('Asked your desktop to open $appName in that workspace.');
+    } on FirebaseException catch (error) {
+      _showMessage(
+        error.message ??
+            'DeskPilot could not open that workspace in the selected editor.',
+      );
+    }
+  }
+
   Future<void> _refreshInstalledApplications(
     Map<String, dynamic>? desktop,
   ) async {
@@ -3090,6 +3271,14 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
                             isSubmitting: _isSubmittingTask,
                             isUploadingMedia: _isUploadingPromptMedia,
                             isListening: _isListening,
+                            agentRuntimes: _desktopAgentRuntimes(
+                              activeDesktop,
+                              taskExecutionOnly: true,
+                            ),
+                            selectedAgentRuntimeId: _effectiveAgentRuntimeId(
+                              activeDesktop,
+                              requiresCodex: _continuationThreadId != null,
+                            ),
                             continuationThreadId: _continuationThreadId,
                             continuationPromptPreview:
                                 _continuationPromptPreview,
@@ -3103,6 +3292,15 @@ class _DeskPilotHomeState extends State<DeskPilotHome>
                             onOpenTools: () => _openDesktopTools(activeDesktop),
                             onSubmit: () => _submitTask(activeDesktop),
                             onVoicePressed: _toggleVoiceInput,
+                            onAgentRuntimeChanged: (value) {
+                              setState(() => _selectedAgentRuntimeId = value);
+                              unawaited(
+                                _prefs?.setString(
+                                  _prefsSelectedAgentRuntimeId,
+                                  value ?? '',
+                                ),
+                              );
+                            },
                             onPickPromptImage: () => _pickAndUploadPromptMedia(
                               video: false,
                               forReply: false,
@@ -4959,6 +5157,8 @@ class _ConsoleTab extends StatelessWidget {
     required this.isSubmitting,
     required this.isUploadingMedia,
     required this.isListening,
+    required this.agentRuntimes,
+    required this.selectedAgentRuntimeId,
     required this.continuationThreadId,
     required this.continuationPromptPreview,
     required this.promptMediaAttachments,
@@ -4969,6 +5169,7 @@ class _ConsoleTab extends StatelessWidget {
     required this.onOpenTools,
     required this.onSubmit,
     required this.onVoicePressed,
+    required this.onAgentRuntimeChanged,
     required this.onPickPromptImage,
     required this.onPickPromptVideo,
     required this.onRemovePromptAttachment,
@@ -4995,6 +5196,8 @@ class _ConsoleTab extends StatelessWidget {
   final bool isSubmitting;
   final bool isUploadingMedia;
   final bool isListening;
+  final List<Map<String, dynamic>> agentRuntimes;
+  final String selectedAgentRuntimeId;
   final String? continuationThreadId;
   final String? continuationPromptPreview;
   final List<_PromptMediaAttachment> promptMediaAttachments;
@@ -5005,6 +5208,7 @@ class _ConsoleTab extends StatelessWidget {
   final VoidCallback onOpenTools;
   final VoidCallback onSubmit;
   final VoidCallback onVoicePressed;
+  final ValueChanged<String?> onAgentRuntimeChanged;
   final VoidCallback onPickPromptImage;
   final VoidCallback onPickPromptVideo;
   final ValueChanged<String> onRemovePromptAttachment;
@@ -5022,6 +5226,14 @@ class _ConsoleTab extends StatelessWidget {
   Widget build(BuildContext context) {
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     final keyboardVisible = bottomInset > 0;
+    final runtimeLockedToCodex = continuationThreadId != null;
+    final runtimeChoices = runtimeLockedToCodex &&
+            !agentRuntimes.any((runtime) => runtime['id']?.toString() == 'codex')
+        ? <Map<String, dynamic>>[
+            const <String, dynamic>{'id': 'codex', 'name': 'Codex CLI'},
+            ...agentRuntimes,
+          ]
+        : agentRuntimes;
     final latestTask = tasks.isNotEmpty ? tasks.first : null;
     final runningCount = tasks
         .where((task) => task['status']?.toString() == 'running')
@@ -5131,6 +5343,33 @@ class _ConsoleTab extends StatelessWidget {
                     hintText: 'Tell DeskPilot what to do on your computer.',
                   ),
                 ),
+                if (runtimeChoices.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    key: ValueKey(
+                      'prompt-runtime-$selectedAgentRuntimeId-$runtimeLockedToCodex',
+                    ),
+                    initialValue: runtimeLockedToCodex
+                        ? 'codex'
+                        : selectedAgentRuntimeId,
+                    decoration: const InputDecoration(
+                      labelText: 'Agent runtime',
+                    ),
+                    items: runtimeChoices
+                        .map(
+                          (runtime) => DropdownMenuItem<String>(
+                            value: runtime['id']?.toString() ?? 'codex',
+                            child: Text(
+                              runtime['name']?.toString() ?? 'Codex CLI',
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: runtimeLockedToCodex
+                        ? null
+                        : onAgentRuntimeChanged,
+                  ),
+                ],
                 const SizedBox(height: 12),
                 Row(
                   children: [
@@ -5590,6 +5829,7 @@ class _DesktopToolsScreen extends StatelessWidget {
     required this.onSandboxChanged,
     required this.onWorkspaceChanged,
     required this.onLaunchApplication,
+    required this.onOpenWorkspaceInApplication,
     required this.onRefreshApplications,
     required this.onOpenSocket,
     required this.onCloseSocket,
@@ -5608,6 +5848,13 @@ class _DesktopToolsScreen extends StatelessWidget {
   final ValueChanged<String?> onWorkspaceChanged;
   final Future<void> Function(String appName, String? appPath)
   onLaunchApplication;
+  final Future<void> Function(
+    String applicationId,
+    String appName,
+    String? appPath,
+    String workspacePath,
+  )
+  onOpenWorkspaceInApplication;
   final Future<void> Function() onRefreshApplications;
   final VoidCallback onOpenSocket;
   final ValueChanged<Map<String, dynamic>> onCloseSocket;
@@ -5636,10 +5883,29 @@ class _DesktopToolsScreen extends StatelessWidget {
               b['name']?.toString() ?? '',
             ),
           );
+    final aiCompatibleApplications =
+        (desktop['aiCompatibleApplications'] as List<dynamic>? ?? const [])
+            .whereType<Map>()
+            .map((entry) => entry.cast<String, dynamic>())
+            .toList();
+    final agentRuntimes =
+        (desktop['agentRuntimes'] as List<dynamic>? ?? const [])
+            .whereType<Map>()
+            .map((entry) => entry.cast<String, dynamic>())
+            .toList();
     final supportsCustomPaths = desktop['supportsCustomPaths'] == true;
     final effectiveWorkspaceId =
         selectedWorkspaceId ??
         (workspaces.isNotEmpty ? workspaces.first['id']?.toString() : null);
+    final effectiveWorkspace = effectiveWorkspaceId == null
+        ? null
+        : workspaces.firstWhere(
+            (workspace) => workspace['id']?.toString() == effectiveWorkspaceId,
+            orElse: () => <String, dynamic>{},
+          );
+    final effectiveWorkspacePath = effectiveWorkspace?['path']?.toString() ?? '';
+    final effectiveWorkspaceName =
+        effectiveWorkspace?['name']?.toString() ?? 'workspace';
 
     return Scaffold(
       appBar: AppBar(title: const Text('Desktop tools')),
@@ -5696,6 +5962,92 @@ class _DesktopToolsScreen extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (aiCompatibleApplications.isNotEmpty ||
+                    agentRuntimes.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(18),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'AI editors + runtimes',
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          const Text(
+                            'Pick an editor explicitly when you want the desktop to open a workspace, and see which runtimes are actually available on that machine.',
+                            style: TextStyle(color: Color(0xFF9EB1C6)),
+                          ),
+                          if (agentRuntimes.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: agentRuntimes
+                                  .map(
+                                    (runtime) => _TagChip(
+                                      label:
+                                          '${runtime['name'] ?? 'Runtime'}${runtime['supportsTaskExecution'] == true ? ' • runnable' : ''}',
+                                    ),
+                                  )
+                                  .toList(),
+                            ),
+                          ],
+                          if (aiCompatibleApplications.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            Text(
+                              effectiveWorkspacePath.isNotEmpty
+                                  ? 'Open $effectiveWorkspaceName directly in a synced editor.'
+                                  : 'Choose a workspace below to enable one-tap editor launches.',
+                              style: const TextStyle(
+                                color: Color(0xFF9EB1C6),
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: aiCompatibleApplications
+                                  .take(8)
+                                  .map(
+                                    (application) => FilledButton.tonalIcon(
+                                      onPressed: effectiveWorkspacePath.isEmpty
+                                          ? null
+                                          : () => onOpenWorkspaceInApplication(
+                                                application['integrationId']
+                                                        ?.toString() ??
+                                                    application['id']
+                                                        ?.toString() ??
+                                                    '',
+                                                application['name']
+                                                        ?.toString() ??
+                                                    'Editor',
+                                                application['path']
+                                                    ?.toString(),
+                                                effectiveWorkspacePath,
+                                              ),
+                                      icon: const Icon(
+                                        Icons.open_in_new_rounded,
+                                      ),
+                                      label: Text(
+                                        application['name']?.toString() ??
+                                            'Editor',
+                                      ),
+                                    ),
+                                  )
+                                  .toList(),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 Card(
                   child: Padding(
@@ -6253,6 +6605,7 @@ class _ConsoleTaskCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final status = task['status']?.toString() ?? 'queued';
     final threadId = task['threadId']?.toString() ?? '';
+    final agentRuntimeId = task['agentRuntimeId']?.toString() ?? '';
     final attachments = _normalizedMediaAttachments(task['mediaAttachments']);
     final replyToPrompt = task['replyToPrompt']?.toString().trim() ?? '';
     final finalMessage = task['finalMessage']?.toString().trim() ?? '';
@@ -6299,6 +6652,8 @@ class _ConsoleTaskCard extends StatelessWidget {
                           runSpacing: 8,
                           children: [
                             _TagChip(label: status),
+                            if (agentRuntimeId.isNotEmpty)
+                              _TagChip(label: agentRuntimeId),
                             if (threadId.isNotEmpty)
                               const _TagChip(label: 'Chat'),
                             if (attachments.isNotEmpty)
@@ -6487,6 +6842,7 @@ class _TaskDetailScreen extends StatelessWidget {
         final status = task['status']?.toString() ?? 'queued';
         final prompt = task['prompt']?.toString() ?? '';
         final workspacePath = task['workspacePath']?.toString() ?? '';
+        final agentRuntimeId = task['agentRuntimeId']?.toString() ?? '';
         final threadId = task['threadId']?.toString() ?? '';
         final canReply =
             threadId.isNotEmpty ||
@@ -6549,6 +6905,8 @@ class _TaskDetailScreen extends StatelessWidget {
                           runSpacing: 8,
                           children: [
                             _TagChip(label: status),
+                            if (agentRuntimeId.isNotEmpty)
+                              _TagChip(label: agentRuntimeId),
                             _TagChip(
                               label:
                                   task['sandboxMode']?.toString() ??

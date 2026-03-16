@@ -31,6 +31,17 @@ import {
   updateDoc,
   where,
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import {
+  DEFAULT_AGENT_RUNTIME_ID as DEFAULT_TASK_RUNTIME_ID,
+  normalizeTaskExecutionRuntime,
+  resolveContinuationRuntime,
+  runtimeSupportsSessionResume,
+  taskCanQueueReply as routedTaskCanQueueReply,
+  taskCountsAsRunning as routedTaskCountsAsRunning,
+  taskReplyActionLabel as routedTaskReplyActionLabel,
+  taskSessionId as routedTaskSessionId,
+  taskSessionRuntimeId as routedTaskSessionRuntimeId,
+} from "./task_routing.mjs";
 
 const firebaseConfig = {
   apiKey: "AIzaSyCtgjZtoMIh_F8_1u3oiN-FdlKMrYeJRBk",
@@ -94,6 +105,7 @@ const state = {
   desktopDoc: null,
   desktopLiveStream: null,
   installedApplications: [],
+  agentRuntimes: [],
   sockets: [],
   codexThreads: [],
   codexThreadEvents: [],
@@ -112,6 +124,9 @@ const state = {
   desktopPrompt: "",
   desktopPromptWorkspaceId: null,
   desktopPromptSandbox: "danger-full-access",
+  desktopPromptAgentRuntimeId: "codex",
+  desktopContinueSessionId: "",
+  desktopContinueSessionRuntimeId: "",
   desktopContinueThreadId: "",
   desktopContinueTaskId: "",
   desktopContinuePrompt: "",
@@ -148,6 +163,62 @@ function nowIso() {
 
 function shortId(value) {
   return String(value || "").slice(0, 8);
+}
+
+function getCompatibleAiApplications() {
+  return [...(state.installedApplications || [])]
+    .filter((application) => application.integrationId)
+    .sort((a, b) => {
+      const rankDelta = Number(a.compatibilityRank || 999) - Number(b.compatibilityRank || 999);
+      if (rankDelta !== 0) {
+        return rankDelta;
+      }
+      return String(a.name || "").localeCompare(String(b.name || ""));
+    });
+}
+
+function getPreferredAiApplication() {
+  const preferredId = String(state.desktop?.preferredAiApplicationId || "").trim();
+  const compatibleApplications = getCompatibleAiApplications();
+  if (!preferredId) {
+    return null;
+  }
+
+  return (
+    compatibleApplications.find(
+      (application) =>
+        application.integrationId === preferredId || application.id === preferredId,
+    ) || null
+  );
+}
+
+function getPreferredAgentRuntimeId() {
+  return normalizeAgentRuntimeId(
+    state.desktop?.preferredAgentRuntimeId || state.desktopPromptAgentRuntimeId,
+  );
+}
+
+function getTaskExecutionRuntimes() {
+  return [...(state.agentRuntimes || [])]
+    .filter((runtime) => runtime.supportsTaskExecution === true)
+    .sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
+}
+
+function formatCompatibleAppLabel(application) {
+  return application?.integrationDisplayName || application?.name || "Compatible editor";
+}
+
+function compatibleApplicationNeedle(application) {
+  const aliases = [
+    application?.integrationDisplayName,
+    application?.name,
+    ...(Array.isArray(application?.promptAliases) ? application.promptAliases : []),
+  ]
+    .map((entry) => String(entry || "").trim().toLowerCase())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+
+  return aliases[0] || "";
 }
 
 function escapeHtml(value) {
@@ -205,10 +276,12 @@ function shouldDeferRenderWhileEditing(snapshot) {
     "threadSearchInput",
     "desktopPromptWorkspace",
     "desktopPromptSandbox",
+    "desktopPromptRuntime",
     "fileAccessMode",
     "dangerousActionMode",
     "desktopNotifications",
     "openAtLogin",
+    "preferredAiApplication",
   ].includes(snapshot.id);
 }
 
@@ -255,6 +328,13 @@ function applyFocusedInputState(snapshot) {
     case "desktopPromptSandbox":
       state.desktopPromptSandbox = snapshot.value || "workspace-write";
       break;
+    case "desktopPromptRuntime":
+      state.desktopPromptAgentRuntimeId = snapshot.value || DEFAULT_TASK_RUNTIME_ID;
+      state.desktop = {
+        ...(state.desktop || {}),
+        preferredAgentRuntimeId: snapshot.value || DEFAULT_TASK_RUNTIME_ID,
+      };
+      break;
     case "fileAccessMode":
       state.desktop = {
         ...(state.desktop || {}),
@@ -283,6 +363,12 @@ function applyFocusedInputState(snapshot) {
       state.desktop = {
         ...(state.desktop || {}),
         openAtLogin: Boolean(snapshot.checked),
+      };
+      break;
+    case "preferredAiApplication":
+      state.desktop = {
+        ...(state.desktop || {}),
+        preferredAiApplicationId: snapshot.value || "",
       };
       break;
     default:
@@ -451,11 +537,28 @@ function threadReplyTargetText(thread) {
   );
 }
 
-function shouldForkFullAccessThread(sandboxMode, resumeThreadId) {
+function taskSessionId(task) {
+  return routedTaskSessionId(task);
+}
+
+function taskSessionRuntimeId(task) {
+  return routedTaskSessionRuntimeId(task);
+}
+
+function supportsSessionResume(runtimeId) {
+  return runtimeSupportsSessionResume(runtimeId, state.agentRuntimes || []);
+}
+
+function shouldForkFullAccessThread(sandboxMode, resumeThreadId, runtimeId = "codex") {
   return (
+    normalizeAgentRuntimeId(runtimeId) === DEFAULT_TASK_RUNTIME_ID &&
     String(sandboxMode || "").trim() === "danger-full-access" &&
     String(resumeThreadId || "").trim().length > 0
   );
+}
+
+function normalizeAgentRuntimeId(value, fallback = DEFAULT_TASK_RUNTIME_ID) {
+  return String(value || fallback).trim() || fallback;
 }
 
 function threadContinuationContext(thread, replyTarget = "") {
@@ -518,23 +621,15 @@ function taskStatusPill(status) {
 }
 
 function taskCountsAsRunning(task) {
-  return ["queued", "running", "waiting_approval"].includes(String(task?.status || ""));
+  return routedTaskCountsAsRunning(task);
 }
 
 function taskCanQueueReply(task) {
-  if (!task) {
-    return false;
-  }
-
-  if (String(task.threadId || "").trim()) {
-    return true;
-  }
-
-  return taskCountsAsRunning(task);
+  return routedTaskCanQueueReply(task, state.agentRuntimes || []);
 }
 
 function taskReplyActionLabel(task) {
-  return String(task?.threadId || "").trim() ? "Reply" : "Queue reply";
+  return routedTaskReplyActionLabel(task, state.agentRuntimes || []);
 }
 
 function renderTaskList(tasks, emptyMessage) {
@@ -548,6 +643,8 @@ function renderTaskList(tasks, emptyMessage) {
       const isHighlighted = task.id === state.highlightTaskId;
       const canCancel = taskCountsAsRunning(task);
       const canReply = taskCanQueueReply(task);
+      const sessionId = taskSessionId(task);
+      const sessionRuntimeId = taskSessionRuntimeId(task);
       const statusNotes = [
         task.replyToPrompt
           ? `<p style="margin-top: 8px;"><strong>Replying to:</strong> ${task.replyToPrompt}</p>`
@@ -558,8 +655,10 @@ function renderTaskList(tasks, emptyMessage) {
         task.waitingOnTaskId
           ? `<p style="margin-top: 8px;"><strong>Waiting on task:</strong> ${shortId(task.waitingOnTaskId)}</p>`
           : "",
-        task.threadId
-          ? `<p style="margin-top: 8px;"><strong>Codex thread:</strong> ${task.threadId}</p>`
+        sessionId
+          ? `<p style="margin-top: 8px;"><strong>${escapeHtml(
+              sessionRuntimeId === DEFAULT_TASK_RUNTIME_ID ? "Session" : `${sessionRuntimeId} session`,
+            )}:</strong> ${escapeHtml(sessionId)}</p>`
           : "",
         task.finalMessage
           ? `<p style="margin-top: 8px;"><strong>Final:</strong> ${task.finalMessage}</p>`
@@ -578,8 +677,9 @@ function renderTaskList(tasks, emptyMessage) {
               <div class="row wrap" style="margin-bottom: 10px;">
                 ${taskStatusPill(task.status)}
                 <span class="pill">${task.sandboxMode}</span>
+                ${task.agentRuntimeId ? `<span class="pill">${task.agentRuntimeId}</span>` : ""}
                 <span class="pill">${shortId(task.id)}</span>
-                ${task.threadId ? `<span class="pill">${task.threadId}</span>` : ""}
+                ${sessionId ? `<span class="pill">${escapeHtml(shortId(sessionId))}</span>` : ""}
               </div>
               <h4>${task.prompt}</h4>
               <p>${task.workspacePath || task.workspaceName || "Unknown workspace"}</p>
@@ -615,6 +715,7 @@ function renderSetupChecklist() {
   const taskRunner = desktop.taskRunner || {};
   const pairedMobiles = state.pairedMobiles || [];
   const security = desktop.security || {};
+  const compatibleApplications = getCompatibleAiApplications();
   const checklist = [
     {
       done: Boolean(state.user?.email),
@@ -633,6 +734,20 @@ function renderSetupChecklist() {
         : "Install Codex on this computer and make sure the command is available in PATH.",
       actionLabel: "",
       actionNav: "",
+    },
+    {
+      done: compatibleApplications.length > 0,
+      title: "AI editor compatibility detected",
+      detail: compatibleApplications.length
+        ? `${compatibleApplications.length} compatible editor${
+            compatibleApplications.length === 1 ? "" : "s"
+          } found: ${compatibleApplications
+            .slice(0, 3)
+            .map((application) => formatCompatibleAppLabel(application))
+            .join(", ")}${compatibleApplications.length > 3 ? ", and more." : "."}`
+        : "Install Cursor, VS Code, Windsurf, Zed, or another supported editor to open workspaces straight from DeskPilot.",
+      actionLabel: "Review compatibility",
+      actionNav: "workspaces",
     },
     {
       done: workspaces.length > 0,
@@ -880,8 +995,40 @@ function renderOverviewSection() {
   const activeTaskCount = state.tasks.filter((task) => task.status === "running").length;
   const activeSockets = state.sockets.filter((socket) => socket.status === "active");
   const workspaces = desktop.workspaces || [];
+  const compatibleApplications = getCompatibleAiApplications();
+  const taskExecutionRuntimes = getTaskExecutionRuntimes();
+  const preferredApplication = getPreferredAiApplication();
   const selectedWorkspaceId =
     state.desktopPromptWorkspaceId || workspaces[0]?.id || "";
+  const runtimeChoices =
+    taskExecutionRuntimes.length > 0
+      ? taskExecutionRuntimes
+      : [{ id: "codex", name: "Codex CLI", provider: "OpenAI" }];
+  const lockedContinuationRuntimeId = normalizeAgentRuntimeId(
+    state.desktopContinueSessionRuntimeId ||
+      (state.desktopContinueThreadId ? DEFAULT_TASK_RUNTIME_ID : ""),
+    "",
+  );
+  const runtimeLockedByContinuation = Boolean(
+    lockedContinuationRuntimeId &&
+      (state.desktopContinueSessionId || state.desktopContinueTaskId),
+  );
+  const selectedRuntimeId = runtimeLockedByContinuation
+    ? lockedContinuationRuntimeId
+    : normalizeTaskExecutionRuntime({
+        requestedAgentRuntimeId: state.desktopPromptAgentRuntimeId,
+        preferredAgentRuntimeId: getPreferredAgentRuntimeId(),
+        runtimes: taskExecutionRuntimes,
+        defaultAgentRuntimeId:
+          taskRunner.defaultAgentRuntimeId || DEFAULT_TASK_RUNTIME_ID,
+      });
+  const selectedRuntime =
+    runtimeChoices.find(
+      (runtime) => normalizeAgentRuntimeId(runtime.id) === selectedRuntimeId,
+    ) || runtimeChoices[0];
+  const selectedRuntimeDetected = taskExecutionRuntimes.some(
+    (runtime) => normalizeAgentRuntimeId(runtime.id) === selectedRuntimeId,
+  );
   const activeEmulators = state.emulatorSessions.filter((session) => session.status === "active");
   const socketSummary = activeSockets.length
     ? activeSockets
@@ -895,14 +1042,20 @@ function renderOverviewSection() {
         <div class="chat-workbench-header">
           <div>
             <div class="section-kicker">New prompt</div>
-            <h2 class="section-title">Start a run the way Codex does</h2>
+            <h2 class="section-title">Start a run with your preferred agent</h2>
             <p class="section-caption">
-              Compose once, keep the thread alive, and let the phone and desktop follow the same conversation.
+              Compose once, keep the session alive when the runtime supports it, and let the phone and desktop follow the same work.
             </p>
           </div>
           <div class="row wrap">
             ${latestTask ? `<span class="pill">${escapeHtml(latestTask.status || "queued")}</span>` : ""}
-            ${taskRunner.hasCodexBinary ? '<span class="pill success">Codex ready</span>' : '<span class="pill danger">Codex missing</span>'}
+            ${
+              selectedRuntimeDetected
+                ? `<span class="pill success">${escapeHtml(
+                    selectedRuntime.name || selectedRuntime.id || "Runtime",
+                  )} ready</span>`
+                : '<span class="pill danger">No runtime detected</span>'
+            }
           </div>
         </div>
         <div class="stack">
@@ -933,17 +1086,39 @@ function renderOverviewSection() {
                 <option value="danger-full-access" ${state.desktopPromptSandbox === "danger-full-access" ? "selected" : ""}>Danger full access</option>
               </select>
             </div>
+            <div class="field">
+              <label for="desktopPromptRuntime">Runtime</label>
+              <select id="desktopPromptRuntime" ${runtimeLockedByContinuation ? "disabled" : ""}>
+                ${runtimeChoices
+                  .map(
+                    (runtime) => `
+                      <option value="${escapeHtml(runtime.id || "codex")}" ${
+                        String(runtime.id || "codex") === String(selectedRuntimeId) ? "selected" : ""
+                      }>
+                        ${escapeHtml(runtime.name || runtime.id || "Codex CLI")}
+                      </option>
+                    `,
+                  )
+                  .join("")}
+              </select>
+            </div>
           </div>
           ${
-            state.desktopContinueThreadId || state.desktopContinueTaskId
+            state.desktopContinueSessionId || state.desktopContinueTaskId
               ? `
                 <div class="thread-quote-card">
                   <h4>${
-                    state.desktopContinueThreadId
-                      ? `Replying to task ${shortId(state.desktopContinueTaskId || state.desktopContinueThreadId)}`
+                    state.desktopContinueSessionId
+                      ? `Replying to ${escapeHtml(
+                          normalizeAgentRuntimeId(
+                            state.desktopContinueSessionRuntimeId || DEFAULT_TASK_RUNTIME_ID,
+                          ),
+                        )} session ${shortId(
+                          state.desktopContinueSessionId,
+                        )}`
                       : `Queueing behind task ${shortId(state.desktopContinueTaskId)}`
                   }</h4>
-                  <p>${state.desktopContinuePrompt || state.desktopContinueThreadId || state.desktopContinueTaskId}</p>
+                  <p>${state.desktopContinuePrompt || state.desktopContinueSessionId || state.desktopContinueTaskId}</p>
                   <div class="row wrap" style="margin-top: 10px;">
                     <button class="button-secondary" id="clearDesktopContinueButton">Clear reply</button>
                   </div>
@@ -995,6 +1170,42 @@ function renderOverviewSection() {
           <div class="list-item compact">
             <h4>Codex command</h4>
             <p>${taskRunner.codexCommand || "codex"}${taskRunner.hasCodexBinary ? "" : " (not found yet)"}</p>
+          </div>
+          <div class="list-item compact">
+            <h4>Compatible AI editors</h4>
+            <p>${
+              compatibleApplications.length
+                ? compatibleApplications
+                    .slice(0, 4)
+                    .map((application) => formatCompatibleAppLabel(application))
+                    .join(", ")
+                : "No supported AI editors have been detected on this desktop yet."
+            }</p>
+          </div>
+          <div class="list-item compact">
+            <h4>Preferred editor</h4>
+            <p>${
+              preferredApplication
+                ? `${formatCompatibleAppLabel(preferredApplication)}${
+                    preferredApplication.aiMode ? ` • ${preferredApplication.aiMode}` : ""
+                  }`
+                : "Pick a preferred editor in Workspaces to open projects faster."
+            }</p>
+          </div>
+          <div class="list-item compact">
+            <h4>Agent runtimes</h4>
+            <p>${
+              state.agentRuntimes.length
+                ? state.agentRuntimes
+                    .map(
+                      (runtime) =>
+                        `${runtime.name} (${runtime.command})${
+                          runtime.supportsTaskExecution ? " • runnable" : ""
+                        }`,
+                    )
+                    .join(", ")
+                : "Only Codex task execution is configured right now."
+            }</p>
           </div>
           </div>
         </section>
@@ -1345,6 +1556,8 @@ function renderEmulatorsSection() {
 function renderWorkspaceSection() {
   const desktop = state.desktop || {};
   const workspaces = desktop.workspaces || [];
+  const compatibleApplications = getCompatibleAiApplications();
+  const preferredApplication = getPreferredAiApplication();
 
   return `
     <div class="grid">
@@ -1365,7 +1578,14 @@ function renderWorkspaceSection() {
                             <h4>${workspace.name}</h4>
                             <p>${workspace.path}</p>
                           </div>
-                          <button class="button-danger" data-remove-workspace="${workspace.id}">Remove</button>
+                          <div class="row wrap">
+                            ${
+                              preferredApplication
+                                ? `<button class="button-secondary" data-open-workspace-editor="${workspace.id}">Open in ${escapeHtml(formatCompatibleAppLabel(preferredApplication))}</button>`
+                                : ""
+                            }
+                            <button class="button-danger" data-remove-workspace="${workspace.id}">Remove</button>
+                          </div>
                         </div>
                       </div>
                     `,
@@ -1376,6 +1596,104 @@ function renderWorkspaceSection() {
         </div>
         <div style="margin-top: 16px;">
           <button class="button" id="addWorkspaceButton">Add workspace</button>
+        </div>
+      </section>
+      <section class="card half">
+        <div class="row" style="justify-content: space-between; align-items: flex-start;">
+          <div>
+            <h2 class="section-title">AI IDE compatibility</h2>
+            <p class="section-caption">
+              DeskPilot can open saved workspaces inside compatible editors like Cursor, VS Code, Windsurf, Zed, and JetBrains IDEs.
+            </p>
+          </div>
+          <button class="button-secondary" id="refreshCompatibilityButton">Refresh apps</button>
+        </div>
+        <div class="stack">
+          <div class="field">
+            <label for="preferredAiApplication">Preferred editor</label>
+            <select id="preferredAiApplication">
+              <option value="">No preferred editor</option>
+              ${compatibleApplications
+                .map(
+                  (application) => `
+                    <option
+                      value="${escapeHtml(application.integrationId || application.id || "")}"
+                      ${
+                        String(desktop.preferredAiApplicationId || "") ===
+                        String(application.integrationId || application.id || "")
+                          ? "selected"
+                          : ""
+                      }
+                    >
+                      ${escapeHtml(formatCompatibleAppLabel(application))}
+                    </option>
+                  `,
+                )
+                .join("")}
+            </select>
+          </div>
+          <div class="list">
+            ${
+              compatibleApplications.length
+                ? compatibleApplications
+                    .map(
+                      (application) => `
+                        <div class="list-item">
+                          <div class="row" style="justify-content: space-between; align-items: flex-start;">
+                            <div>
+                              <h4>${escapeHtml(formatCompatibleAppLabel(application))}</h4>
+                              <p>${
+                                application.aiMode
+                                  ? `${escapeHtml(application.aiMode)} • `
+                                  : ""
+                              }${
+                                application.cliCommand
+                                  ? `CLI available as ${escapeHtml(application.cliCommand)}`
+                                  : "Openable through the native desktop bridge"
+                              }</p>
+                              <div class="row wrap" style="margin-top: 10px;">
+                                ${
+                                  application.aiFamily
+                                    ? `<span class="pill">${escapeHtml(application.aiFamily)}</span>`
+                                    : ""
+                                }
+                                ${
+                                  application.supportsWorkspaceOpen
+                                    ? '<span class="pill success">Workspace ready</span>'
+                                    : ""
+                                }
+                              </div>
+                            </div>
+                            <button class="button-secondary" data-launch-application="${
+                              application.integrationId || application.id || ""
+                            }">Open app</button>
+                          </div>
+                        </div>
+                      `,
+                    )
+                    .join("")
+                : '<div class="empty">No supported AI editors are installed yet. Cursor, VS Code, Windsurf, Zed, and common JetBrains IDEs will appear here automatically.</div>'
+            }
+          </div>
+          ${
+            state.agentRuntimes.length
+              ? `
+                <div class="list-item compact">
+                  <h4>Detected agent runtimes</h4>
+                  <p>${escapeHtml(
+                    state.agentRuntimes
+                      .map(
+                        (runtime) =>
+                          `${runtime.name} (${runtime.command})${
+                            runtime.supportsTaskExecution ? " • runnable" : ""
+                          }`,
+                      )
+                      .join(", "),
+                  )}</p>
+                </div>
+              `
+              : ""
+          }
         </div>
       </section>
       <section class="card half">
@@ -1728,6 +2046,13 @@ function bindCommonEvents() {
   document.getElementById("saveSecurityButton")?.addEventListener("mousedown", () => {
     beginInteractionLock(2500);
   });
+  document.getElementById("refreshCompatibilityButton")?.addEventListener("click", async () => {
+    try {
+      await refreshInstalledApplications();
+    } catch (error) {
+      window.alert(error?.message || "DeskPilot could not refresh compatible apps.");
+    }
+  });
 
   document.getElementById("desktopPromptInput")?.addEventListener("input", (event) => {
     state.desktopPrompt = event.target.value;
@@ -1792,6 +2117,26 @@ function bindCommonEvents() {
   });
   document.getElementById("desktopPromptSandbox")?.addEventListener("blur", () => {
     if (state.activeEditorId === "desktopPromptSandbox") {
+      state.activeEditorId = "";
+    }
+    flushDeferredRenderSoon();
+  });
+
+  document.getElementById("desktopPromptRuntime")?.addEventListener("change", (event) => {
+    beginInteractionLock();
+    const selectedRuntimeId = normalizeAgentRuntimeId(event.target.value);
+    state.desktopPromptAgentRuntimeId = selectedRuntimeId;
+    state.desktop = {
+      ...(state.desktop || {}),
+      preferredAgentRuntimeId: selectedRuntimeId,
+    };
+    persistPreferredAgentRuntime(selectedRuntimeId).catch(console.error);
+  });
+  document.getElementById("desktopPromptRuntime")?.addEventListener("focus", () => {
+    state.activeEditorId = "desktopPromptRuntime";
+  });
+  document.getElementById("desktopPromptRuntime")?.addEventListener("blur", () => {
+    if (state.activeEditorId === "desktopPromptRuntime") {
       state.activeEditorId = "";
     }
     flushDeferredRenderSoon();
@@ -1871,17 +2216,39 @@ function bindCommonEvents() {
     flushDeferredRenderSoon();
   });
 
+  document.getElementById("preferredAiApplication")?.addEventListener("change", (event) => {
+    beginInteractionLock();
+    state.desktop = {
+      ...(state.desktop || {}),
+      preferredAiApplicationId: event.target.value || "",
+    };
+  });
+  document.getElementById("preferredAiApplication")?.addEventListener("focus", () => {
+    state.activeEditorId = "preferredAiApplication";
+  });
+  document.getElementById("preferredAiApplication")?.addEventListener("blur", () => {
+    if (state.activeEditorId === "preferredAiApplication") {
+      state.activeEditorId = "";
+    }
+    flushDeferredRenderSoon();
+  });
+
   document.getElementById("desktopPromptSendButton")?.addEventListener("click", async () => {
     try {
       await createDesktopTask({
         prompt: state.desktopPrompt,
         workspaceId: state.desktopPromptWorkspaceId,
         sandboxMode: state.desktopPromptSandbox,
+        agentRuntimeId: state.desktopPromptAgentRuntimeId,
+        resumeSessionId: state.desktopContinueSessionId,
+        resumeSessionRuntimeId: state.desktopContinueSessionRuntimeId,
         resumeThreadId: state.desktopContinueThreadId,
         replyToTaskId: state.desktopContinueTaskId,
         replyToPrompt: state.desktopContinuePrompt,
       });
       state.desktopPrompt = "";
+      state.desktopContinueSessionId = "";
+      state.desktopContinueSessionRuntimeId = "";
       state.desktopContinueThreadId = "";
       state.desktopContinueTaskId = "";
       state.desktopContinuePrompt = "";
@@ -1894,6 +2261,8 @@ function bindCommonEvents() {
 
   document.getElementById("desktopPromptClearButton")?.addEventListener("click", () => {
     state.desktopPrompt = "";
+    state.desktopContinueSessionId = "";
+    state.desktopContinueSessionRuntimeId = "";
     state.desktopContinueThreadId = "";
     state.desktopContinueTaskId = "";
     state.desktopContinuePrompt = "";
@@ -1901,6 +2270,8 @@ function bindCommonEvents() {
   });
 
   document.getElementById("clearDesktopContinueButton")?.addEventListener("click", () => {
+    state.desktopContinueSessionId = "";
+    state.desktopContinueSessionRuntimeId = "";
     state.desktopContinueThreadId = "";
     state.desktopContinueTaskId = "";
     state.desktopContinuePrompt = "";
@@ -1913,6 +2284,26 @@ function bindCommonEvents() {
       await syncDesktopDoc({
         workspaces: await readDesktopWorkspaces(),
       });
+    });
+  });
+
+  document.querySelectorAll("[data-open-workspace-editor]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      try {
+        await openWorkspaceInPreferredEditor(button.dataset.openWorkspaceEditor);
+      } catch (error) {
+        window.alert(error?.message || "DeskPilot could not open that workspace in the preferred editor.");
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-launch-application]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      try {
+        await launchCompatibleApplication(button.dataset.launchApplication);
+      } catch (error) {
+        window.alert(error?.message || "DeskPilot could not launch that application.");
+      }
     });
   });
 
@@ -1940,11 +2331,16 @@ function bindCommonEvents() {
       if (!task) {
         return;
       }
-      if (!task.threadId && !taskCountsAsRunning(task)) {
+      if (!taskCanQueueReply(task)) {
         window.alert("DeskPilot cannot queue a reply for this task anymore.");
         return;
       }
-      state.desktopContinueThreadId = task.threadId || "";
+      state.desktopContinueSessionId = taskSessionId(task);
+      state.desktopContinueSessionRuntimeId = taskSessionRuntimeId(task);
+      state.desktopContinueThreadId =
+        taskSessionRuntimeId(task) === DEFAULT_TASK_RUNTIME_ID
+          ? taskSessionId(task)
+          : "";
       state.desktopContinueTaskId = task.id;
       state.desktopContinuePrompt =
         task.finalMessage || task.replyToPrompt || task.prompt || "";
@@ -1969,6 +2365,8 @@ function bindCommonEvents() {
         return;
       }
       state.desktopContinueThreadId = thread.id;
+      state.desktopContinueSessionId = thread.id;
+      state.desktopContinueSessionRuntimeId = DEFAULT_TASK_RUNTIME_ID;
       state.desktopContinueTaskId = "";
       state.desktopContinuePrompt = threadReplyTargetText(thread);
       state.desktopPromptWorkspaceId = "";
@@ -2037,11 +2435,71 @@ function bindCommonEvents() {
   });
 }
 
+async function launchCompatibleApplication(applicationId, workspacePath = "") {
+  const compatibleApplication = getCompatibleAiApplications().find(
+    (application) =>
+      application.integrationId === applicationId || application.id === applicationId,
+  );
+  if (!compatibleApplication) {
+    throw new Error("That compatible editor is no longer available.");
+  }
+
+  return window.desktopApi.launchApplication({
+    applicationId: compatibleApplication.integrationId || compatibleApplication.id,
+    appName: compatibleApplication.name,
+    appPath: compatibleApplication.path || "",
+    workspacePath,
+  });
+}
+
+async function openWorkspaceInPreferredEditor(workspaceId) {
+  const workspaces = state.desktop?.workspaces || [];
+  const workspace = workspaces.find((entry) => entry.id === workspaceId);
+  if (!workspace?.path) {
+    throw new Error("That workspace is no longer available.");
+  }
+
+  const preferredApplication = getPreferredAiApplication();
+  if (!preferredApplication) {
+    throw new Error("Choose a preferred editor first.");
+  }
+
+  await launchCompatibleApplication(
+    preferredApplication.integrationId || preferredApplication.id,
+    workspace.path,
+  );
+}
+
+async function persistPreferredAgentRuntime(runtimeId) {
+  const preferredAgentRuntimeId = normalizeAgentRuntimeId(runtimeId);
+  const desktop = await window.desktopApi.updateSettings({
+    preferredAgentRuntimeId,
+  });
+
+  state.desktop = {
+    ...(state.desktop || {}),
+    ...desktop,
+    preferredAgentRuntimeId,
+  };
+  state.desktopPromptAgentRuntimeId = preferredAgentRuntimeId;
+  state.agentRuntimes = desktop.agentRuntimes || state.agentRuntimes;
+  await syncDesktopDoc({
+    preferredAgentRuntimeId,
+    agentRuntimes: desktop.agentRuntimes || state.agentRuntimes,
+  });
+  render();
+}
+
 async function saveDesktopSettings() {
   const fileAccessMode = document.getElementById("fileAccessMode")?.value || "prompt";
   const dangerousActionMode = document.getElementById("dangerousActionMode")?.value || "prompt";
   const desktopNotifications = document.getElementById("desktopNotifications")?.checked ?? true;
   const openAtLogin = document.getElementById("openAtLogin")?.checked ?? true;
+  const preferredAiApplicationId =
+    document.getElementById("preferredAiApplication")?.value || "";
+  const preferredAgentRuntimeId = normalizeAgentRuntimeId(
+    state.desktop?.preferredAgentRuntimeId || state.desktopPromptAgentRuntimeId,
+  );
 
   const desktop = await window.desktopApi.updateSettings({
     security: {
@@ -2050,14 +2508,22 @@ async function saveDesktopSettings() {
     },
     desktopNotifications,
     openAtLogin,
+    preferredAiApplicationId,
+    preferredAgentRuntimeId,
   });
 
   state.desktop = desktop;
+  state.installedApplications = desktop.installedApplications || state.installedApplications;
+  state.agentRuntimes = desktop.agentRuntimes || state.agentRuntimes;
   await syncDesktopDoc({
     workspaces: desktop.workspaces,
     security: desktop.security,
     desktopNotifications,
     openAtLogin,
+    preferredAiApplicationId,
+    preferredAgentRuntimeId,
+    agentRuntimes: desktop.agentRuntimes || state.agentRuntimes,
+    aiCompatibleApplications: getCompatibleAiApplications(),
   });
   render();
 }
@@ -2065,6 +2531,13 @@ async function saveDesktopSettings() {
 async function readDesktopWorkspaces() {
   const desktop = await window.desktopApi.getLocalState();
   state.desktop = desktop;
+  state.desktopPromptAgentRuntimeId = normalizeTaskExecutionRuntime({
+    requestedAgentRuntimeId:
+      state.desktopPromptAgentRuntimeId || desktop.preferredAgentRuntimeId,
+    preferredAgentRuntimeId: desktop.preferredAgentRuntimeId || "",
+    runtimes: desktop.agentRuntimes || [],
+    defaultAgentRuntimeId: DEFAULT_TASK_RUNTIME_ID,
+  });
   return desktop.workspaces || [];
 }
 
@@ -2137,6 +2610,14 @@ async function ensureSignedInUser(user) {
     state.desktop = desktop;
     state.desktopLiveStream = desktop.desktopLiveStream || null;
     state.installedApplications = desktop.installedApplications || [];
+    state.agentRuntimes = desktop.agentRuntimes || [];
+    state.desktopPromptAgentRuntimeId = normalizeTaskExecutionRuntime({
+      requestedAgentRuntimeId:
+        state.desktopPromptAgentRuntimeId || desktop.preferredAgentRuntimeId,
+      preferredAgentRuntimeId: desktop.preferredAgentRuntimeId || "",
+      runtimes: desktop.agentRuntimes || [],
+      defaultAgentRuntimeId: DEFAULT_TASK_RUNTIME_ID,
+    });
     state.desktopPromptWorkspaceId =
       state.desktopPromptWorkspaceId || desktop.workspaces?.[0]?.id || null;
     const userRef = doc(db, "users", user.uid);
@@ -2172,6 +2653,9 @@ async function ensureSignedInUser(user) {
       runWhenLocked: desktop.runWhenLocked,
       desktopLiveStream: state.desktopLiveStream,
       installedApplications: state.installedApplications,
+      aiCompatibleApplications: getCompatibleAiApplications(),
+      agentRuntimes: state.agentRuntimes,
+      preferredAiApplicationId: desktop.preferredAiApplicationId || "",
     });
     await cleanupDuplicateDesktopDocs(user.uid, desktop);
     await recoverDesktopTasks(desktop.taskRunner?.activeTaskIds || []);
@@ -2204,6 +2688,8 @@ async function ensureSignedInUser(user) {
 
 async function syncDesktopDoc(extra = {}) {
   const desktop = state.desktop || (await window.desktopApi.getLocalState());
+  const compatibleApplications =
+    extra.aiCompatibleApplications ?? getCompatibleAiApplications();
   const deviceRef = doc(db, "desktopDevices", desktop.deviceId);
   await setDoc(
     deviceRef,
@@ -2233,6 +2719,18 @@ async function syncDesktopDoc(extra = {}) {
       emulatorTargets: extra.emulatorTargets ?? state.emulatorTargets ?? [],
       installedApplications:
         extra.installedApplications ?? state.installedApplications ?? desktop.installedApplications ?? [],
+      aiCompatibleApplications: compatibleApplications,
+      agentRuntimes: extra.agentRuntimes ?? state.agentRuntimes ?? desktop.agentRuntimes ?? [],
+      preferredAiApplicationId:
+        extra.preferredAiApplicationId ??
+        state.desktop?.preferredAiApplicationId ??
+        desktop.preferredAiApplicationId ??
+        "",
+      preferredAgentRuntimeId:
+        extra.preferredAgentRuntimeId ??
+        state.desktop?.preferredAgentRuntimeId ??
+        desktop.preferredAgentRuntimeId ??
+        DEFAULT_TASK_RUNTIME_ID,
       status: "online",
       online: true,
       codexCommand: desktop.taskRunner?.codexCommand || desktop.codexCommand || "codex",
@@ -2697,6 +3195,32 @@ function subscribeDesktopCollections(ownerUid, desktopId) {
         state.codexProcesses = state.desktopDoc?.runningCodexProcesses || state.codexProcesses;
         state.emulatorTargets = state.desktopDoc?.emulatorTargets || [];
         state.installedApplications = state.desktopDoc?.installedApplications || state.installedApplications;
+        state.agentRuntimes = state.desktopDoc?.agentRuntimes || state.agentRuntimes;
+        state.desktop = {
+          ...(state.desktop || {}),
+          preferredAiApplicationId:
+            state.desktopDoc?.preferredAiApplicationId ||
+            state.desktop?.preferredAiApplicationId ||
+            "",
+          preferredAgentRuntimeId:
+            state.desktopDoc?.preferredAgentRuntimeId ||
+            state.desktop?.preferredAgentRuntimeId ||
+            DEFAULT_TASK_RUNTIME_ID,
+        };
+        state.desktopPromptAgentRuntimeId = normalizeTaskExecutionRuntime({
+          requestedAgentRuntimeId:
+            state.desktopPromptAgentRuntimeId ||
+            state.desktop?.preferredAgentRuntimeId ||
+            DEFAULT_TASK_RUNTIME_ID,
+          preferredAgentRuntimeId:
+            state.desktop?.preferredAgentRuntimeId || DEFAULT_TASK_RUNTIME_ID,
+          runtimes: state.agentRuntimes || [],
+          defaultAgentRuntimeId: DEFAULT_TASK_RUNTIME_ID,
+          forcedRuntimeId:
+            state.desktopContinueSessionId && state.desktopContinueSessionRuntimeId
+              ? state.desktopContinueSessionRuntimeId
+              : "",
+        });
         const docOwnerUid = state.desktopDoc?.ownerUid || "";
         const isOwnedByUser = !docOwnerUid || docOwnerUid === ownerUid;
         const appearsOffline =
@@ -3135,14 +3659,36 @@ async function refreshInstalledApplications() {
     return [];
   }
 
-  const applications = await window.desktopApi.listInstalledApplications();
+  const desktop = await window.desktopApi.getLocalState();
+  const applications = desktop.installedApplications || [];
+  state.desktop = {
+    ...state.desktop,
+    ...desktop,
+  };
   state.installedApplications = applications;
+  state.agentRuntimes = desktop.agentRuntimes || [];
   state.desktop = {
     ...state.desktop,
     installedApplications: applications,
+    preferredAiApplicationId:
+      desktop.preferredAiApplicationId || state.desktop?.preferredAiApplicationId || "",
+    preferredAgentRuntimeId:
+      desktop.preferredAgentRuntimeId || state.desktop?.preferredAgentRuntimeId || DEFAULT_TASK_RUNTIME_ID,
   };
+  state.desktopPromptAgentRuntimeId = normalizeTaskExecutionRuntime({
+    requestedAgentRuntimeId:
+      state.desktopPromptAgentRuntimeId || state.desktop?.preferredAgentRuntimeId,
+    preferredAgentRuntimeId: state.desktop?.preferredAgentRuntimeId || "",
+    runtimes: state.agentRuntimes,
+    defaultAgentRuntimeId: DEFAULT_TASK_RUNTIME_ID,
+  });
   await syncDesktopDoc({
     installedApplications: applications,
+    aiCompatibleApplications: getCompatibleAiApplications(),
+    agentRuntimes: state.agentRuntimes,
+    preferredAiApplicationId: state.desktop?.preferredAiApplicationId || "",
+    preferredAgentRuntimeId:
+      state.desktop?.preferredAgentRuntimeId || DEFAULT_TASK_RUNTIME_ID,
   });
   render();
   return applications;
@@ -3276,19 +3822,37 @@ function extractApplicationLaunchRequest(prompt) {
   }
 
   const applications = [...(state.installedApplications || [])].sort(
-    (a, b) => String(b.name || "").length - String(a.name || "").length,
+    (a, b) => {
+      const aNeedle = compatibleApplicationNeedle(a);
+      const bNeedle = compatibleApplicationNeedle(b);
+      return bNeedle.length - aNeedle.length;
+    },
   );
   const match = applications.find((appEntry) => {
-    const name = String(appEntry.name || "").toLowerCase();
-    return name && lower.includes(name);
+    const aliases = [
+      appEntry.integrationDisplayName,
+      appEntry.name,
+      ...(Array.isArray(appEntry.promptAliases) ? appEntry.promptAliases : []),
+    ]
+      .map((entry) => String(entry || "").trim().toLowerCase())
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
+
+    return aliases.some((alias) => lower.includes(alias));
   });
   if (!match) {
     return null;
   }
 
   return {
+    applicationId: match.integrationId || match.id || "",
     appName: match.name,
     appPath: match.path || "",
+    workspacePathWanted:
+      Boolean(match.supportsWorkspaceOpen) &&
+      /\b(workspace|repo|repository|project|codebase|here|this repo|this project|this workspace)\b/.test(
+        lower,
+      ),
   };
 }
 
@@ -3296,6 +3860,9 @@ async function createDesktopTask({
   prompt,
   workspaceId,
   sandboxMode,
+  agentRuntimeId = "",
+  resumeSessionId = "",
+  resumeSessionRuntimeId = "",
   resumeThreadId = "",
   replyToTaskId = "",
   replyToPrompt = "",
@@ -3311,14 +3878,28 @@ async function createDesktopTask({
   }
 
   const workspaces = state.desktop.workspaces || [];
+  const requestedResumeSessionId = String(
+    resumeSessionId || resumeThreadId || "",
+  ).trim();
+  let requestedResumeSessionRuntimeId = normalizeAgentRuntimeId(
+    resumeSessionRuntimeId ||
+      (requestedResumeSessionId && resumeThreadId ? DEFAULT_TASK_RUNTIME_ID : ""),
+    "",
+  );
   let workspace =
     workspaces.find((entry) => entry.id === workspaceId) ||
     workspaces[0];
-  if ((!workspace?.path || !workspaceId) && resumeThreadId) {
-    const thread = state.codexThreads.find((entry) => entry.id === resumeThreadId);
+  if (
+    (!workspace?.path || !workspaceId) &&
+    requestedResumeSessionId &&
+    requestedResumeSessionRuntimeId === DEFAULT_TASK_RUNTIME_ID
+  ) {
+    const thread = state.codexThreads.find(
+      (entry) => entry.id === requestedResumeSessionId,
+    );
     if (thread?.cwd) {
       workspace = {
-        id: workspaceId || `thread-${resumeThreadId}`,
+        id: workspaceId || `thread-${requestedResumeSessionId}`,
         name: thread.title || "Codex thread path",
         path: thread.cwd,
       };
@@ -3329,14 +3910,44 @@ async function createDesktopTask({
   }
 
   let effectivePrompt = trimmedPrompt;
-  let effectiveResumeThreadId = String(resumeThreadId || "").trim();
-  if (shouldForkFullAccessThread(sandboxMode, effectiveResumeThreadId)) {
-    const thread = state.codexThreads.find((entry) => entry.id === effectiveResumeThreadId);
+  const parentTask =
+    state.tasks.find((entry) => entry.id === replyToTaskId) || null;
+  const requestedAgentRuntimeId = normalizeTaskExecutionRuntime({
+    requestedAgentRuntimeId:
+      agentRuntimeId || state.desktopPromptAgentRuntimeId || DEFAULT_TASK_RUNTIME_ID,
+    preferredAgentRuntimeId: getPreferredAgentRuntimeId(),
+    runtimes: state.agentRuntimes || [],
+    defaultAgentRuntimeId: DEFAULT_TASK_RUNTIME_ID,
+  });
+  const effectiveAgentRuntimeId = resolveContinuationRuntime({
+    requestedAgentRuntimeId,
+    preferredAgentRuntimeId: getPreferredAgentRuntimeId(),
+    runtimes: state.agentRuntimes || [],
+    resumeSessionId: requestedResumeSessionId,
+    resumeSessionRuntimeId: requestedResumeSessionRuntimeId,
+    replyToTask: parentTask,
+    defaultAgentRuntimeId: DEFAULT_TASK_RUNTIME_ID,
+  });
+  let effectiveResumeSessionId = requestedResumeSessionId;
+  if (!requestedResumeSessionRuntimeId && effectiveResumeSessionId) {
+    requestedResumeSessionRuntimeId = effectiveAgentRuntimeId;
+  }
+  let effectiveResumeSessionRuntimeId =
+    requestedResumeSessionRuntimeId || "";
+  if (
+    shouldForkFullAccessThread(
+      sandboxMode,
+      effectiveResumeSessionId,
+      effectiveResumeSessionRuntimeId || effectiveAgentRuntimeId,
+    )
+  ) {
+    const thread = state.codexThreads.find((entry) => entry.id === effectiveResumeSessionId);
     const continuationContext = threadContinuationContext(thread, replyToPrompt);
     if (continuationContext) {
       effectivePrompt = `${continuationContext}${trimmedPrompt}`;
     }
-    effectiveResumeThreadId = "";
+    effectiveResumeSessionId = "";
+    effectiveResumeSessionRuntimeId = "";
   }
 
   const taskPayload = {
@@ -3344,6 +3955,7 @@ async function createDesktopTask({
     desktopDeviceId: state.desktop.deviceId,
     mobileInstallationId,
     prompt: effectivePrompt,
+    agentRuntimeId: effectiveAgentRuntimeId,
     workspaceId: workspace.id,
     workspaceName: workspace.name,
     workspacePath: workspace.path,
@@ -3354,8 +3966,17 @@ async function createDesktopTask({
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
-  if (effectiveResumeThreadId) {
-    taskPayload.resumeThreadId = effectiveResumeThreadId;
+  if (effectiveResumeSessionId) {
+    taskPayload.resumeSessionId = effectiveResumeSessionId;
+    taskPayload.resumeSessionRuntimeId =
+      effectiveResumeSessionRuntimeId || effectiveAgentRuntimeId;
+    if (
+      normalizeAgentRuntimeId(
+        effectiveResumeSessionRuntimeId || effectiveAgentRuntimeId,
+      ) === DEFAULT_TASK_RUNTIME_ID
+    ) {
+      taskPayload.resumeThreadId = effectiveResumeSessionId;
+    }
   }
   if (replyToTaskId) {
     taskPayload.continuedFromTaskId = replyToTaskId;
@@ -3385,6 +4006,9 @@ async function sendThreadReply(threadId) {
     prompt,
     workspaceId: matchingWorkspace?.id || "",
     sandboxMode: state.desktopPromptSandbox || "workspace-write",
+    agentRuntimeId: DEFAULT_TASK_RUNTIME_ID,
+    resumeSessionId: thread.id,
+    resumeSessionRuntimeId: DEFAULT_TASK_RUNTIME_ID,
     resumeThreadId: thread.id,
     replyToPrompt: threadReplyTargetText(thread),
   });
@@ -3393,23 +4017,33 @@ async function sendThreadReply(threadId) {
 }
 
 async function resolveQueuedTaskContinuation(task, taskRef) {
-  let resumeThreadId = String(task.resumeThreadId || "").trim();
+  let resumeSessionId = String(task.resumeSessionId || task.resumeThreadId || "").trim();
+  let resumeSessionRuntimeId = normalizeAgentRuntimeId(
+    task.resumeSessionRuntimeId ||
+      (resumeSessionId && task.resumeThreadId ? DEFAULT_TASK_RUNTIME_ID : "") ||
+      task.agentRuntimeId ||
+      DEFAULT_TASK_RUNTIME_ID,
+    "",
+  );
   let workspaceId = String(task.workspaceId || "").trim();
   let workspaceName = String(task.workspaceName || "").trim();
   let workspacePath = String(task.workspacePath || "").trim();
   let replyToPrompt = String(task.replyToPrompt || "").trim();
   let prompt = String(task.prompt || "").trim();
+  let agentRuntimeId = normalizeAgentRuntimeId(
+    task.agentRuntimeId || DEFAULT_TASK_RUNTIME_ID,
+  );
   const parentTaskId = String(task.continuedFromTaskId || "").trim();
 
-  if (!resumeThreadId && parentTaskId) {
+  if (!resumeSessionId && parentTaskId) {
     const parentSnapshot = await getDoc(doc(db, "desktopTasks", parentTaskId));
     if (!parentSnapshot.exists()) {
       throw new Error("DeskPilot could not find the task this reply was queued behind.");
     }
 
     const parentTask = parentSnapshot.data() || {};
-    const parentThreadId = String(parentTask.threadId || "").trim();
-    const parentStatus = String(parentTask.status || "").trim();
+    const parentSessionId = taskSessionId(parentTask);
+    const parentRuntimeId = taskSessionRuntimeId(parentTask);
 
     if (!workspacePath) {
       workspacePath = String(parentTask.workspacePath || "").trim();
@@ -3427,10 +4061,12 @@ async function resolveQueuedTaskContinuation(task, taskRef) {
         String(parentTask.prompt || "").trim();
     }
 
-    if (parentThreadId) {
-      resumeThreadId = parentThreadId;
-    } else if (taskCountsAsRunning(parentTask)) {
-      const queueReason = `Waiting for task ${shortId(parentTaskId)} to finish syncing its Codex thread.`;
+    if (parentSessionId && supportsSessionResume(parentRuntimeId)) {
+      resumeSessionId = parentSessionId;
+      resumeSessionRuntimeId = parentRuntimeId;
+      agentRuntimeId = parentRuntimeId;
+    } else if (taskCountsAsRunning(parentTask) && supportsSessionResume(parentRuntimeId)) {
+      const queueReason = `Waiting for task ${shortId(parentTaskId)} to publish its resumable ${parentRuntimeId} session.`;
       if (
         String(task.queueReason || "") !== queueReason ||
         String(task.waitingOnTaskId || "") !== parentTaskId
@@ -3444,27 +4080,60 @@ async function resolveQueuedTaskContinuation(task, taskRef) {
       return { ready: false };
     } else {
       throw new Error(
-        "DeskPilot could not attach this queued reply because the earlier run never produced a resumable Codex thread.",
+        "DeskPilot could not attach this queued reply because the earlier run never produced a resumable session.",
       );
     }
   }
 
-  if (shouldForkFullAccessThread(task.sandboxMode, resumeThreadId)) {
-    const thread = state.codexThreads.find((entry) => entry.id === resumeThreadId);
+  if (
+    shouldForkFullAccessThread(
+      task.sandboxMode,
+      resumeSessionId,
+      resumeSessionRuntimeId || agentRuntimeId,
+    )
+  ) {
+    const thread = state.codexThreads.find((entry) => entry.id === resumeSessionId);
     const continuationContext = threadContinuationContext(thread, replyToPrompt);
     if (continuationContext && !prompt.startsWith(continuationContext)) {
       prompt = `${continuationContext}${prompt}`;
     }
-    resumeThreadId = "";
+    resumeSessionId = "";
+    resumeSessionRuntimeId = "";
   }
 
   const patch = {};
   if (prompt && prompt !== String(task.prompt || "").trim()) {
     patch.prompt = prompt;
   }
-  if (resumeThreadId && resumeThreadId !== String(task.resumeThreadId || "").trim()) {
-    patch.resumeThreadId = resumeThreadId;
-  } else if (!resumeThreadId && String(task.resumeThreadId || "").trim()) {
+  if (
+    resumeSessionId &&
+    resumeSessionId !== String(task.resumeSessionId || task.resumeThreadId || "").trim()
+  ) {
+    patch.resumeSessionId = resumeSessionId;
+  } else if (!resumeSessionId && String(task.resumeSessionId || "").trim()) {
+    patch.resumeSessionId = deleteField();
+  }
+  if (
+    resumeSessionRuntimeId &&
+    resumeSessionRuntimeId !== String(task.resumeSessionRuntimeId || "").trim()
+  ) {
+    patch.resumeSessionRuntimeId = resumeSessionRuntimeId;
+  } else if (!resumeSessionRuntimeId && String(task.resumeSessionRuntimeId || "").trim()) {
+    patch.resumeSessionRuntimeId = deleteField();
+  }
+  if (
+    resumeSessionId &&
+    normalizeAgentRuntimeId(resumeSessionRuntimeId || agentRuntimeId) ===
+      DEFAULT_TASK_RUNTIME_ID &&
+    resumeSessionId !== String(task.resumeThreadId || "").trim()
+  ) {
+    patch.resumeThreadId = resumeSessionId;
+  } else if (
+    (!resumeSessionId ||
+      normalizeAgentRuntimeId(resumeSessionRuntimeId || agentRuntimeId) !==
+        DEFAULT_TASK_RUNTIME_ID) &&
+    String(task.resumeThreadId || "").trim()
+  ) {
     patch.resumeThreadId = deleteField();
   }
   if (workspaceId && workspaceId !== String(task.workspaceId || "").trim()) {
@@ -3478,6 +4147,9 @@ async function resolveQueuedTaskContinuation(task, taskRef) {
   }
   if (replyToPrompt && replyToPrompt !== String(task.replyToPrompt || "").trim()) {
     patch.replyToPrompt = replyToPrompt;
+  }
+  if (agentRuntimeId && agentRuntimeId !== String(task.agentRuntimeId || "").trim()) {
+    patch.agentRuntimeId = agentRuntimeId;
   }
   if (String(task.queueReason || "").trim()) {
     patch.queueReason = deleteField();
@@ -3495,7 +4167,15 @@ async function resolveQueuedTaskContinuation(task, taskRef) {
     task: {
       ...task,
       ...(prompt ? { prompt } : {}),
-      ...(resumeThreadId ? { resumeThreadId } : {}),
+      ...(resumeSessionId ? { resumeSessionId } : {}),
+      ...(resumeSessionRuntimeId ? { resumeSessionRuntimeId } : {}),
+      resumeThreadId:
+        resumeSessionId &&
+        normalizeAgentRuntimeId(resumeSessionRuntimeId || agentRuntimeId) ===
+          DEFAULT_TASK_RUNTIME_ID
+          ? resumeSessionId
+          : "",
+      ...(agentRuntimeId ? { agentRuntimeId } : {}),
       ...(workspaceId ? { workspaceId } : {}),
       ...(workspaceName ? { workspaceName } : {}),
       ...(workspacePath ? { workspacePath } : {}),
@@ -3657,12 +4337,22 @@ async function startTaskExecution(task) {
 
     const appLaunchRequest = extractApplicationLaunchRequest(task.prompt);
     if (appLaunchRequest) {
-      const launched = await window.desktopApi.launchApplication(appLaunchRequest);
+      const launched = await window.desktopApi.launchApplication({
+        ...appLaunchRequest,
+        workspacePath:
+          appLaunchRequest.workspacePathWanted && task.workspacePath
+            ? task.workspacePath
+            : "",
+      });
       await updateDoc(taskRef, {
         status: "completed",
-        finalMessage: `${launched.name} opened locally on the desktop.`,
+        finalMessage: launched.openedPath
+          ? `${launched.name} opened ${launched.openedPath} locally on the desktop.`
+          : `${launched.name} opened locally on the desktop.`,
         logs: [
-          `[${nowIso()}] DeskPilot opened ${launched.name} through the native desktop bridge.`,
+          launched.openedPath
+            ? `[${nowIso()}] DeskPilot opened ${launched.name} with ${launched.openedPath} through the native desktop bridge.`
+            : `[${nowIso()}] DeskPilot opened ${launched.name} through the native desktop bridge.`,
         ],
         updatedAt: serverTimestamp(),
         completedAt: serverTimestamp(),
@@ -3704,6 +4394,10 @@ async function startTaskExecution(task) {
       prompt: task.prompt,
       cwd: task.workspacePath,
       sandboxMode: task.sandboxMode,
+      agentRuntimeId: task.agentRuntimeId || DEFAULT_TASK_RUNTIME_ID,
+      resumeSessionId: task.resumeSessionId || task.threadId || "",
+      resumeSessionRuntimeId:
+        task.resumeSessionRuntimeId || task.sessionRuntimeId || task.agentRuntimeId || "",
       resumeThreadId: task.resumeThreadId || "",
       mediaAttachments: Array.isArray(task.mediaAttachments)
         ? task.mediaAttachments
@@ -3760,10 +4454,24 @@ async function handleDesktopCommand(command) {
       resultMessage = "Stopped the live desktop preview.";
     } else if (command.type === "launch_application") {
       const launched = await window.desktopApi.launchApplication({
+        applicationId: command.applicationId,
         appName: command.appName,
         appPath: command.appPath,
+        workspacePath: command.workspacePath,
       });
-      resultMessage = `${launched.name} opened locally on the desktop.`;
+      resultMessage = launched.openedPath
+        ? `${launched.name} opened ${launched.openedPath} locally on the desktop.`
+        : `${launched.name} opened locally on the desktop.`;
+    } else if (command.type === "open_workspace_in_application") {
+      const launched = await window.desktopApi.launchApplication({
+        applicationId: command.applicationId,
+        appName: command.appName,
+        appPath: command.appPath,
+        workspacePath: command.workspacePath,
+      });
+      resultMessage = launched.openedPath
+        ? `${launched.name} opened ${launched.openedPath} locally on the desktop.`
+        : `${launched.name} opened locally on the desktop.`;
     } else if (command.type === "refresh_installed_applications") {
       const applications = await refreshInstalledApplications();
       resultMessage = `Synced ${applications.length} installed applications from this desktop.`;
@@ -3911,6 +4619,18 @@ async function flushTask(taskId) {
   if (buffer.threadId) {
     update.threadId = buffer.threadId;
   }
+  if (buffer.sessionId) {
+    update.sessionId = buffer.sessionId;
+  }
+  if (buffer.sessionRuntimeId) {
+    update.sessionRuntimeId = buffer.sessionRuntimeId;
+  }
+  if (buffer.sessionKind) {
+    update.sessionKind = buffer.sessionKind;
+  }
+  if (typeof buffer.supportsSessionResume === "boolean") {
+    update.supportsSessionResume = buffer.supportsSessionResume;
+  }
   if (buffer.finalMessage) {
     update.finalMessage = buffer.finalMessage;
   }
@@ -3940,6 +4660,10 @@ window.desktopApi.onTaskEvent((event) => {
       logs: [],
       events: [],
       threadId: "",
+      sessionId: "",
+      sessionRuntimeId: "",
+      sessionKind: "",
+      supportsSessionResume: null,
       finalMessage: "",
       status: "",
       error: "",
@@ -3953,6 +4677,13 @@ window.desktopApi.onTaskEvent((event) => {
     buffer.events.push(event.event);
   } else if (event.type === "thread") {
     buffer.threadId = event.threadId || "";
+    buffer.sessionId = event.threadId || buffer.sessionId || "";
+    buffer.sessionRuntimeId =
+      buffer.sessionRuntimeId || DEFAULT_TASK_RUNTIME_ID;
+    buffer.sessionKind = buffer.sessionKind || "thread";
+    if (buffer.supportsSessionResume == null) {
+      buffer.supportsSessionResume = true;
+    }
     if (buffer.threadId) {
       syncCodexThreads().catch(console.error);
       setTimeout(() => {
@@ -3961,6 +4692,14 @@ window.desktopApi.onTaskEvent((event) => {
       setTimeout(() => {
         syncCodexThreads().catch(console.error);
       }, 3200);
+    }
+  } else if (event.type === "session") {
+    buffer.sessionId = event.sessionId || buffer.sessionId || "";
+    buffer.sessionRuntimeId =
+      event.sessionRuntimeId || buffer.sessionRuntimeId || "";
+    buffer.sessionKind = event.sessionKind || buffer.sessionKind || "";
+    if (typeof event.supportsSessionResume === "boolean") {
+      buffer.supportsSessionResume = event.supportsSessionResume;
     }
   } else if (event.type === "final_message") {
     buffer.finalMessage = event.finalMessage || "";

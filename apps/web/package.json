@@ -1,0 +1,19 @@
+{
+  "name": "@deskpilot/web",
+  "private": true,
+  "version": "0.0.0",
+  "description": "DeskPilot web app scaffold",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    }
+  },
+  "types": "./src/index.d.ts",
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "export": "node ./scripts/export-static.mjs",
+    "test": "node --test"
+  }
+}

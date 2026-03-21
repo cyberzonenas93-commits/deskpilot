@@ -1,0 +1,81 @@
+[
+  {
+    "version": "1",
+    "kind": "command",
+    "messageId": "msg-command-1",
+    "accountId": "acct-1",
+    "deviceId": "device-1",
+    "sessionId": null,
+    "createdAt": "2026-03-17T00:00:00.000Z",
+    "payload": {
+      "commandType": "start_session",
+      "summary": "Start a support session.",
+      "args": {
+        "mode": "prompt"
+      }
+    }
+  },
+  {
+    "version": "1",
+    "kind": "prompt_request",
+    "messageId": "msg-prompt-request-1",
+    "accountId": "acct-1",
+    "deviceId": "device-1",
+    "sessionId": null,
+    "createdAt": "2026-03-17T00:00:01.000Z",
+    "payload": {
+      "mode": "guided",
+      "prompt": "Help me reconnect the host.",
+      "queueItemId": "queue-1"
+    }
+  },
+  {
+    "version": "1",
+    "kind": "prompt_response",
+    "messageId": "msg-prompt-response-1",
+    "accountId": "acct-1",
+    "deviceId": "device-1",
+    "sessionId": "session-1",
+    "createdAt": "2026-03-17T00:00:02.000Z",
+    "payload": {
+      "responseText": "I can help with that.",
+      "result": {
+        "kind": "success",
+        "title": "Ready to help",
+        "message": "DeskPilot can walk through the next step.",
+        "nextStep": "Open the session details screen.",
+        "details": []
+      }
+    }
+  },
+  {
+    "version": "1",
+    "kind": "session_signal",
+    "messageId": "msg-signal-1",
+    "accountId": "acct-1",
+    "deviceId": "device-1",
+    "sessionId": "session-1",
+    "createdAt": "2026-03-17T00:00:03.000Z",
+    "payload": {
+      "type": "offer",
+      "body": "{\"sdp\":\"sample\"}"
+    }
+  },
+  {
+    "version": "1",
+    "kind": "remote_control",
+    "messageId": "msg-remote-1",
+    "accountId": "acct-1",
+    "deviceId": "device-1",
+    "sessionId": "session-1",
+    "createdAt": "2026-03-17T00:00:04.000Z",
+    "payload": {
+      "action": "pointer_move",
+      "x": 320,
+      "y": 180,
+      "deltaX": null,
+      "deltaY": null,
+      "key": null
+    }
+  }
+]

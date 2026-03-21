@@ -1,0 +1,44 @@
+{
+  "name": "deskpilot-monorepo",
+  "private": true,
+  "version": "0.0.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*",
+    "services/*"
+  ],
+  "scripts": {
+    "test": "npm run test --workspaces --if-present",
+    "memory:check": "node scripts/check-memory.mjs",
+    "queue:next": "node scripts/select-next-task.mjs",
+    "queue:validate": "node scripts/validate-queue.mjs",
+    "scaffold:verify": "node scripts/verify-scaffold.mjs",
+    "web:build": "npm --prefix apps/web run build",
+    "hosting:check": "node scripts/hosting-sanity.mjs",
+    "deploy:hosting": "firebase --config ../firebase.json deploy --only hosting",
+    "turn:config": "node scripts/render-turn-config.mjs --stdout",
+    "smoke:turn-relay": "node scripts/turn-relay-smoke.mjs",
+    "smoke:network-matrix": "node scripts/network-matrix-smoke.mjs",
+    "smoke:product-ux": "node scripts/product-ux-smoke.mjs",
+    "smoke:transport": "node scripts/realtime-transport-smoke.mjs",
+    "smoke:webrtc": "node scripts/webrtc-media-smoke.mjs",
+    "smoke:connectivity": "node scripts/network-condition-smoke.mjs",
+    "smoke:native-runtime": "node scripts/native-runtime-smoke.mjs",
+    "smoke:emulator-product": "firebase --config ../firebase.json emulators:exec --only firestore \"node scripts/emulator-product-smoke.mjs\"",
+    "smoke:realtime": "npm run smoke:emulator-product",
+    "smoke:release": "node scripts/release-smoke.mjs"
+  },
+  "dependencies": {
+    "@roamhq/wrtc": "^0.10.0",
+    "firebase": "^11.6.1",
+    "firebase-admin": "^13.1.0",
+    "jpeg-js": "^0.4.4",
+    "pngjs": "^7.0.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^4.0.1",
+    "electron": "^41.0.3",
+    "esbuild": "^0.27.4"
+  }
+}

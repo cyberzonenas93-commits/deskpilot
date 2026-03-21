@@ -1,0 +1,9 @@
+.git
+.DS_Store
+node_modules
+**/node_modules
+apps/web/dist
+firebase-debug.log
+firebase-debug.*.log
+firestore-debug.log
+npm-debug.log

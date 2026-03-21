@@ -1,0 +1,21 @@
+# DeskPilot TURN template
+# Render with: node deskpilot/scripts/render-turn-config.mjs --stdout > /tmp/deskpilot-turnserver.conf
+
+listening-port={{TURN_PORT}}
+listening-ip={{TURN_LISTEN_IP}}
+relay-ip={{TURN_RELAY_IP}}
+realm={{TURN_REALM}}
+fingerprint
+lt-cred-mech
+user={{TURN_USERNAME}}:{{TURN_CREDENTIAL}}
+min-port={{TURN_MIN_PORT}}
+max-port={{TURN_MAX_PORT}}
+no-cli
+no-multicast-peers
+allow-loopback-peers
+no-tls
+no-dtls
+log-file=stdout
+simple-log
+pidfile=
+{{EXTERNAL_IP_LINE}}

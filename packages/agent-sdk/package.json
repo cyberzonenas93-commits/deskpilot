@@ -1,0 +1,11 @@
+{
+  "name": "@deskpilot/agent-sdk",
+  "private": true,
+  "version": "0.0.0",
+  "description": "DeskPilot host agent SDK runner",
+  "type": "module",
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "test": "node --test"
+  }
+}

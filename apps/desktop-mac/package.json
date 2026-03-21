@@ -1,0 +1,13 @@
+{
+  "name": "@deskpilot/desktop-mac",
+  "private": true,
+  "version": "0.0.0",
+  "description": "DeskPilot macOS host shell",
+  "type": "module",
+  "scripts": {
+    "app": "npm run build && electron ./src/electron-main.js",
+    "dev": "node ./scripts/build.mjs",
+    "build": "node ./scripts/build.mjs",
+    "test": "node --test --test-force-exit"
+  }
+}

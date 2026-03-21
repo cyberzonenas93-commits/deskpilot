@@ -1,0 +1,19 @@
+{
+  "name": "@deskpilot/signaling",
+  "private": true,
+  "version": "0.0.0",
+  "description": "DeskPilot signaling service scaffold",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    }
+  },
+  "types": "./src/index.d.ts",
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "start": "node ./src/server.mjs",
+    "test": "node --test"
+  }
+}

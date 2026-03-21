@@ -1,0 +1,10 @@
+.env
+.DS_Store
+.firebase
+.turbo
+coverage
+dist
+build
+node_modules
+*.log
+apps/desktop-mac/report.*.json
